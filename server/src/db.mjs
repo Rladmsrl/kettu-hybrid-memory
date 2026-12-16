@@ -1,3 +1,5 @@
+import { installAI } from './ai-schema.mjs'
+import { priorityHint, importance } from './rules.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -90,6 +92,13 @@ export class MemoryDatabase {
     }
     this.dbPath = dbPath
     this.db = new DatabaseSync(dbPath)
+    // SQLite lower() handles ASCII only. Match the active search's Unicode conversion.
+    this.db.function('khm_lower', { deterministic: true }, (text) => text.toLowerCase())
+    this.db.function(
+      'session_score',
+      { deterministic: true },
+      (priority_hint, updated_at, now) => importance({ priority_hint, updated_at }, now).score,
+    )
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
@@ -154,11 +163,12 @@ export class MemoryDatabase {
     `)
     this.transaction(() => {
       const version = this.db.prepare('PRAGMA user_version').get().user_version
-      if (version > 1) throw new Error('Unsupported database version')
-      if (version === 1) return
+      if (version > 2) throw new Error('Unsupported database version')
+      if (version === 2) return
       // Legacy revisions use a reusable public ID. Only the latest incarnation
       // belongs to a surviving row. A fresh insert always starts at version 1.
-      this.db.exec(`
+      if (version === 0)
+        this.db.exec(`
         ALTER TABLE memories ADD COLUMN trash_id TEXT;
         ALTER TABLE memories ADD COLUMN embedding_version INTEGER;
         UPDATE memories SET trash_id = lower(hex(randomblob(16))) WHERE deleted_at IS NOT NULL;
@@ -177,7 +187,62 @@ export class MemoryDatabase {
         );
         PRAGMA user_version = 1;
       `)
+      this.db.exec(`
+        ALTER TABLE memories ADD COLUMN priority_hint TEXT NOT NULL DEFAULT 'normal';
+        ALTER TABLE memories ADD COLUMN manual_score INTEGER CHECK(manual_score BETWEEN 0 AND 100);
+        ALTER TABLE memories ADD COLUMN is_protected INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE memories ADD COLUMN expires_at INTEGER;
+        ALTER TABLE memories ADD COLUMN archived_at INTEGER;
+        ALTER TABLE memories ADD COLUMN archive_reason TEXT;
+        ALTER TABLE memories ADD COLUMN merged_into INTEGER REFERENCES memories(pk) ON DELETE SET NULL;
+        ALTER TABLE memories ADD COLUMN cleaned_at INTEGER;
+        CREATE INDEX idx_archive ON memories(scope_key, archived_at, updated_at DESC) WHERE deleted_at IS NULL;
+        CREATE INDEX idx_merged ON memories(merged_into) WHERE merged_into IS NOT NULL;
+        CREATE TABLE organization (
+          scope_key TEXT PRIMARY KEY, policy TEXT NOT NULL, revision INTEGER NOT NULL
+        );
+        CREATE TABLE dismissed_pairs (
+          a INTEGER REFERENCES memories(pk) ON DELETE CASCADE,
+          b INTEGER REFERENCES memories(pk) ON DELETE CASCADE,
+          va INTEGER NOT NULL, vb INTEGER NOT NULL, PRIMARY KEY(a,b)
+        );
+        CREATE TABLE activity (
+          seq INTEGER PRIMARY KEY, scope_key TEXT NOT NULL, action TEXT NOT NULL, at INTEGER NOT NULL,
+          memory_pk INTEGER REFERENCES memories(pk) ON DELETE CASCADE,
+          related_pk INTEGER REFERENCES memories(pk) ON DELETE SET NULL
+        );
+        CREATE INDEX idx_activity_scope ON activity(scope_key, seq DESC);
+        PRAGMA user_version = 2;
+      `)
+      const update = this.db.prepare('UPDATE memories SET priority_hint=? WHERE pk=?')
+      const read = this.db.prepare(
+        'SELECT pk,title,description,body FROM memories WHERE pk>? ORDER BY pk LIMIT 200',
+      )
+      let last = 0
+      for (;;) {
+        const page = read.all(last)
+        if (!page.length) break
+        for (const row of page) {
+          update.run(priorityHint(row), row.pk)
+          last = row.pk
+        }
+      }
     })
+    this.clock = Date.now
+    this.db.function('khm_now', () => this.recallTime ?? this.clock())
+    this.transaction(() => installAI(this.db))
+  }
+
+  // Only wrap synchronous reads. One timestamp covers both sides of a scheduled
+  // transition, including counts, ranking and page materialization.
+  readAt(time, read) {
+    const previous = this.recallTime
+    this.recallTime = time
+    try {
+      return read()
+    } finally {
+      this.recallTime = previous
+    }
   }
 
   // Only synchronous SQLite work belongs here. Never hold the lock over a network call.
@@ -198,6 +263,9 @@ export class MemoryDatabase {
   }
 
   upsertFts(pk, title, description, body) {
+    this.db
+      .prepare('UPDATE memories SET priority_hint=? WHERE pk=?')
+      .run(priorityHint({ title, description, body }), pk)
     const cjkTokens = buildCjkTokens(`${title}\n${description}\n${body}`)
     this.db.prepare('DELETE FROM memories_fts WHERE rowid = ?').run(pk)
     this.db
@@ -249,7 +317,7 @@ export class MemoryDatabase {
   getRow(scopeKey, id, includeDeleted = false) {
     const sql = includeDeleted
       ? 'SELECT * FROM memories WHERE scope_key = ? AND id = ?'
-      : 'SELECT * FROM memories WHERE scope_key = ? AND id = ? AND deleted_at IS NULL'
+      : 'SELECT * FROM memories WHERE scope_key = ? AND id = ? AND deleted_at IS NULL AND archived_at IS NULL'
     return this.db.prepare(sql).get(scopeKey, id) ?? null
   }
 
@@ -373,7 +441,7 @@ export class MemoryDatabase {
     const nextVersion = (existing.version ?? 1) + 1
     this.db
       .prepare(
-        'UPDATE memories SET deleted_at = NULL, trash_id = NULL, updated_at = ?, embedding_version = CASE WHEN embedding_version = version THEN version + 1 END, version = ? WHERE pk = ?',
+        'UPDATE memories SET deleted_at = NULL, trash_id = NULL, updated_at = ?, is_protected = 1, expires_at = NULL, cleaned_at = NULL, embedding_version = CASE WHEN embedding_version = version THEN version + 1 END, version = ? WHERE pk = ?',
       )
       .run(restoredAt, nextVersion, existing.pk)
     this.upsertFts(existing.pk, existing.title, existing.description, existing.body)
@@ -401,11 +469,13 @@ export class MemoryDatabase {
       this.db
         .prepare(
           `DELETE FROM memories_fts WHERE rowid IN
-        (SELECT pk FROM memories WHERE deleted_at <= ?)`,
+        (SELECT pk FROM memories WHERE deleted_at <= ? AND cleaned_at IS NULL)`,
         )
         .run(cutoffMs)
       return Number(
-        this.db.prepare('DELETE FROM memories WHERE deleted_at <= ?').run(cutoffMs).changes,
+        this.db
+          .prepare('DELETE FROM memories WHERE deleted_at <= ? AND cleaned_at IS NULL')
+          .run(cutoffMs).changes,
       )
     })
   }
@@ -456,13 +526,15 @@ export class MemoryDatabase {
   listActiveByScope(scopeKey, offset = 0, limit = 50) {
     const total = Number(
       this.db
-        .prepare('SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND deleted_at IS NULL')
+        .prepare(
+          'SELECT COUNT(*) AS cnt FROM recalled WHERE scope_key = ? AND deleted_at IS NULL AND archived_at IS NULL',
+        )
         .get(scopeKey)?.cnt ?? 0,
     )
     const rows = this.db
       .prepare(
-        `SELECT pk, version, id, title, description, updated_at FROM memories
-         WHERE scope_key = ? AND deleted_at IS NULL
+        `SELECT pk, version, id, title, description, updated_at FROM recalled
+         WHERE scope_key = ? AND deleted_at IS NULL AND archived_at IS NULL
          ORDER BY updated_at DESC, pk DESC
          LIMIT ? OFFSET ?`,
       )
@@ -474,10 +546,11 @@ export class MemoryDatabase {
     const rows = this.db
       .prepare(
         `
-      SELECT pk, version, id, title, description, body, updated_at,
+      SELECT pk, version, id, title, description, body, updated_at, is_protected,
+        EXISTS(SELECT 1 FROM ai_allowed a WHERE a.pk=recalled.pk AND a.version=recalled.version) AS allowed,
         CASE WHEN embedding_model = ? AND embedding_version = version
           AND length(embedding) = ? THEN embedding END AS vector
-      FROM memories WHERE scope_key = ? AND deleted_at IS NULL
+      FROM recalled WHERE scope_key = ? AND deleted_at IS NULL AND archived_at IS NULL
     `,
       )
       .iterate(model, dimensions * 4, scopeKey)
@@ -494,8 +567,8 @@ export class MemoryDatabase {
       .prepare(
         `
       SELECT m.pk, bm25(memories_fts, 4.0, 2.0, 1.0, 2.5) AS score
-      FROM memories_fts f JOIN memories m ON m.pk = f.rowid
-      WHERE memories_fts MATCH ? AND m.scope_key = ? AND m.deleted_at IS NULL
+      FROM memories_fts f JOIN recalled m ON m.pk = f.rowid
+      WHERE memories_fts MATCH ? AND m.scope_key = ? AND m.deleted_at IS NULL AND m.archived_at IS NULL
       ORDER BY score ASC, m.updated_at DESC, m.pk DESC
     `,
       )
@@ -510,9 +583,9 @@ export class MemoryDatabase {
       .prepare(
         `
       SELECT m.* FROM json_each(?) AS page
-      CROSS JOIN memories m ON m.pk = json_extract(page.value, '$[0]')
+      CROSS JOIN recalled m ON m.pk = json_extract(page.value, '$[0]')
         AND m.version = json_extract(page.value, '$[1]')
-      WHERE m.scope_key = ? AND m.deleted_at IS NULL
+      WHERE m.scope_key = ? AND m.deleted_at IS NULL AND m.archived_at IS NULL
       ORDER BY page.key
     `,
       )
@@ -522,10 +595,10 @@ export class MemoryDatabase {
   async rebuildVectors(embeddings) {
     if (!embeddings?.enabled) throw new Error('Configure an embedding provider first')
     const next = this.db.prepare(`SELECT pk, version, title, description, body
-      FROM memories WHERE pk > ? AND deleted_at IS NULL ORDER BY pk LIMIT 1`)
+      FROM memories WHERE pk > ? AND deleted_at IS NULL AND archived_at IS NULL ORDER BY pk LIMIT 1`)
     const save = this.db
       .prepare(`UPDATE memories SET embedding = ?, embedding_model = ?, embedding_version = version
-      WHERE pk = ? AND version = ? AND deleted_at IS NULL`)
+      WHERE pk = ? AND version = ? AND deleted_at IS NULL AND archived_at IS NULL`)
     let updated = 0
     let skipped = 0
     let pk = 0
@@ -546,7 +619,7 @@ export class MemoryDatabase {
       .prepare(
         `SELECT layer, COUNT(*) AS cnt
          FROM memories
-         WHERE deleted_at IS NULL
+         WHERE deleted_at IS NULL AND archived_at IS NULL
          GROUP BY layer`,
       )
       .all()
@@ -561,7 +634,7 @@ export class MemoryDatabase {
     const embeddedCount = Number(
       this.db
         .prepare(
-          'SELECT COUNT(*) AS cnt FROM memories WHERE deleted_at IS NULL AND embedding IS NOT NULL AND embedding_version = version AND embedding_model = ? AND (? IS NULL OR length(embedding) = ?)',
+          'SELECT COUNT(*) AS cnt FROM memories WHERE deleted_at IS NULL AND archived_at IS NULL AND embedding IS NOT NULL AND embedding_version = version AND embedding_model = ? AND (? IS NULL OR length(embedding) = ?)',
         )
         .get(model, dimensions, dimensions * 4)?.cnt ?? 0,
     )
@@ -569,14 +642,20 @@ export class MemoryDatabase {
   }
 
   scopeKeys() {
-    return this.db.prepare('SELECT DISTINCT scope_key FROM memories ORDER BY scope_key')
-      .all().map(row => row.scope_key)
+    return this.db
+      .prepare(
+        'SELECT scope_key FROM memories UNION SELECT scope_key FROM organization UNION SELECT scope_key FROM ai_policy ORDER BY scope_key',
+      )
+      .all()
+      .map((row) => row.scope_key)
   }
 
-  exportAll(includeDeleted = false) {
-    const sql = includeDeleted
-      ? 'SELECT * FROM memories ORDER BY scope_key, updated_at DESC'
-      : 'SELECT * FROM memories WHERE deleted_at IS NULL ORDER BY scope_key, updated_at DESC'
-    return this.db.prepare(sql).all()
+  exportAll(includeDeleted = false, includeArchived = false) {
+    return this.db
+      .prepare(
+        `SELECT * FROM memories WHERE (? OR deleted_at IS NULL)
+      AND (? OR archived_at IS NULL) ORDER BY scope_key, updated_at DESC`,
+      )
+      .all(+includeDeleted, +includeArchived)
   }
 }

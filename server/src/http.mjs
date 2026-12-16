@@ -3,13 +3,20 @@ import crypto from 'node:crypto'
 import http from 'node:http'
 import { MemoryServiceError } from './service.mjs'
 
-const files = new Map([
-  ['/', ['index.html', 'text/html']],
-  ['/app.js', ['app.js', 'text/javascript']],
-  ['/app.css', ['app.css', 'text/css']],
-].map(([route, [file, type]]) => [route, {
-  type, content: readFileSync(new URL('../web/' + file, import.meta.url)),
-}]))
+const files = new Map(
+  [
+    ['/', ['index.html', 'text/html']],
+    ['/intelligence.js', ['intelligence.js', 'text/javascript']],
+    ['/app.js', ['app.js', 'text/javascript']],
+    ['/app.css', ['app.css', 'text/css']],
+  ].map(([route, [file, type]]) => [
+    route,
+    {
+      type,
+      content: readFileSync(new URL('../web/' + file, import.meta.url)),
+    },
+  ]),
+)
 
 const MAX_BODY_BYTES = 512 * 1024
 
@@ -73,8 +80,10 @@ export function createMemoryHttpServer({ service, config, log = () => {} }) {
 
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
-    res.setHeader('Content-Security-Policy',
-      "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+    )
     if (method === 'GET' && files.has(url.pathname)) {
       const { type, content } = files.get(url.pathname)
       res.writeHead(200, { 'content-type': type + '; charset=utf-8', 'cache-control': 'no-store' })
@@ -95,6 +104,15 @@ export function createMemoryHttpServer({ service, config, log = () => {} }) {
     }
 
     try {
+      if (method === 'POST' && url.pathname.startsWith('/v1/ai/')) {
+        if (!config.apiToken) return sendJson(res, 403, { ok: false, code: 'auth_required' })
+        const action = url.pathname.slice('/v1/ai/'.length)
+        return sendJson(res, 200, await service.intelligent(action, await readJsonBody(req)))
+      }
+      if (method === 'POST' && url.pathname.startsWith('/v1/manage/')) {
+        const action = url.pathname.slice('/v1/manage/'.length)
+        return sendJson(res, 200, service.manage(action, await readJsonBody(req)))
+      }
       if (method === 'GET' && url.pathname === '/v1/scopes') {
         return sendJson(res, 200, { scopes: service.db.scopeKeys() })
       }
@@ -181,7 +199,12 @@ export function createMemoryHttpServer({ service, config, log = () => {} }) {
       }
       if (method === 'GET' && url.pathname === '/v1/export') {
         const includeDeleted = url.searchParams.get('includeDeleted') === 'true'
-        return sendJson(res, 200, { entries: service.exportEntries({ includeDeleted }) })
+        return sendJson(res, 200, {
+          entries: service.exportEntries({
+            includeDeleted,
+            includeArchived: url.searchParams.get('includeArchived') === 'true',
+          }),
+        })
       }
 
       return sendJson(res, 404, {

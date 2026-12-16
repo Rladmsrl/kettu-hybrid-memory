@@ -39,6 +39,24 @@ const purgeTimer = setInterval(
 )
 purgeTimer.unref()
 
+// No external services. Each opted-in scope gets its own short atomic batch.
+const maintenanceTimer = setInterval(
+  () => {
+    try {
+      service.maintain((err) => log('warn', 'Memory maintenance failed: ' + err.message))
+    } catch (err) {
+      log('warn', 'Memory maintenance unavailable: ' + err.message)
+    }
+  },
+  10 * 60 * 1000,
+)
+maintenanceTimer.unref()
+
+const aiTimer = setInterval(() => {
+  service.ai.tick().catch(() => log('warn', 'Intelligence queue unavailable'))
+}, 750)
+aiTimer.unref()
+
 server.listen(config.port, config.host, () => {
   const status = service.getStatus()
   log('info', `Listening on http://${config.host}:${server.address().port} (db: ${config.dbPath})`)
@@ -47,7 +65,10 @@ server.listen(config.port, config.host, () => {
 
 const shutdown = (sig) => {
   log('info', `Received ${sig}, shutting down...`)
+  clearInterval(maintenanceTimer)
   clearInterval(purgeTimer)
+  clearInterval(aiTimer)
+  service.ai.close()
   server.close(() => {
     db.close()
     process.exit(0)

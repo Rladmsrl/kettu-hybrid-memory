@@ -1,3 +1,12 @@
+# 0.2.1
+
+默认使用基础模式，无需模型密钥。新增重复记忆合并、重要性评分、冲突核对、到期归档与可恢复清理。自动合并、归档和清理均需单独开启。云端智能按范围授权，处理历史记忆需另行确认。插件权限不变。升级前请先[备份并在副本上验证](OPERATIONS.md)。
+
+- Added opt-in, per-scope cloud search, relationship and score suggestions, reversible effective dates and evidence-checked drafts. Model calls run outside writes and session startup. See [setup](docs/ai-setup.md).
+- Added reversible merges, explainable session ranking and manual overrides.
+- Added local conflict suggestions, per-scope previews, protection, archives, expiry and recoverable cleanup. Automated changes require opt-in. No new Kettu permission.
+- Migrates SQLite schema 1 to 2. Back up first and stage on a copy. The 0.2.1 plugin can still use core functions on a 0.2.0 server.
+
 # 0.2.0
 
 - Added a same-origin bilingual manager, connection diagnostics and read-only scope-specific similarity hints.

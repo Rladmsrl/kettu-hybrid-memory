@@ -1,3 +1,4 @@
+import { modelConfig } from './models.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -62,19 +63,11 @@ export function loadConfig(overrides = {}) {
     .trim()
     .replace(/\/+$/, '')
 
-  const embeddingBaseUrl = (
-    overrides.embeddingBaseUrl ??
-    process.env.EMBEDDING_BASE_URL ??
-    ''
-  )
+  const embeddingBaseUrl = (overrides.embeddingBaseUrl ?? process.env.EMBEDDING_BASE_URL ?? '')
     .trim()
     .replace(/\/+$/, '')
   const embeddingApiKey = (overrides.embeddingApiKey ?? process.env.EMBEDDING_API_KEY ?? '').trim()
-  const embeddingModel = (
-    overrides.embeddingModel ??
-    process.env.EMBEDDING_MODEL ??
-    ''
-  ).trim()
+  const embeddingModel = (overrides.embeddingModel ?? process.env.EMBEDDING_MODEL ?? '').trim()
   const embeddingTimeoutMs =
     overrides.embeddingTimeoutMs ?? parseIntEnv('EMBEDDING_TIMEOUT_MS', 2500, 300, 30000)
 
@@ -97,18 +90,28 @@ export function loadConfig(overrides = {}) {
     validateServerUrl(embeddingBaseUrl)
     const endpoint = new URL(embeddingBaseUrl)
     if (!embeddingModel) throw new Error('Set EMBEDDING_MODEL')
-    if (mode === 'local' && (!['127.0.0.1', '[::1]'].includes(endpoint.hostname) ||
-        endpoint.pathname !== '/v1' || process.env.NODE_USE_ENV_PROXY === '1' ||
-        process.execArgv.includes('--use-env-proxy') || process.env.NODE_OPTIONS?.includes('--use-env-proxy')))
+    if (
+      mode === 'local' &&
+      (!['127.0.0.1', '[::1]'].includes(endpoint.hostname) ||
+        endpoint.pathname !== '/v1' ||
+        process.env.NODE_USE_ENV_PROXY === '1' ||
+        process.execArgv.includes('--use-env-proxy') ||
+        process.env.NODE_OPTIONS?.includes('--use-env-proxy'))
+    )
       throw new Error('Local embeddings require a loopback IP and /v1 path without proxy')
-    if (mode === 'remote' && (endpoint.protocol !== 'https:' || !embeddingApiKey ||
-        !(overrides.embeddingBaseUrl ?? process.env.EMBEDDING_BASE_URL)))
+    if (
+      mode === 'remote' &&
+      (endpoint.protocol !== 'https:' ||
+        !embeddingApiKey ||
+        !(overrides.embeddingBaseUrl ?? process.env.EMBEDDING_BASE_URL))
+    )
       throw new Error('Remote embeddings require an explicit HTTPS endpoint and API key')
   }
   return {
     host,
     port,
     apiToken,
+    ai: overrides.ai ?? modelConfig(),
     allowUnauthenticated,
     dbPath,
     publicBaseUrl,

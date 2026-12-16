@@ -6,6 +6,8 @@
 !server/src/embeddings.mjs
 !server/src/http.mjs
 !server/src/index.mjs
+!server/src/rules.mjs
+!server/src/organize.mjs
 !server/src/search.mjs
 !server/src/service.mjs
 !server/src/similar.mjs
@@ -14,3 +16,8 @@
 !server/web/app.css
 !scripts/reindex.mjs
 !scripts/snapshot.mjs
+!server/src/ai-schema.mjs
+!server/src/intelligence.mjs
+!server/src/models.mjs
+!server/src/judgment.mjs
+!server/web/intelligence.js

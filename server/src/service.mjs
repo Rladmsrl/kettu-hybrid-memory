@@ -1,3 +1,7 @@
+import { Intelligence } from './intelligence.mjs'
+import { ModelError } from './models.mjs'
+import { blockedText } from './judgment.mjs'
+import { MemoryServiceError, Organizer, validateProperties } from './organize.mjs'
 import crypto from 'node:crypto'
 import { scopeKeyOf } from './db.mjs'
 import { buildEmbeddingText } from './embeddings.mjs'
@@ -21,14 +25,7 @@ export const LIMITS = {
 const VALID_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/
 const VALID_LAYERS = new Set(['global', 'project', 'bot'])
 
-export class MemoryServiceError extends Error {
-  constructor(code, message, status = 400) {
-    super(message)
-    this.name = 'MemoryServiceError'
-    this.code = code
-    this.status = status
-  }
-}
+export { MemoryServiceError }
 
 function charLen(str) {
   return Array.from(str).length
@@ -154,11 +151,13 @@ function generateEntryId(title, db, scopeKey) {
 }
 
 export class HybridMemoryService {
-  constructor({ db, embeddings, config, now = () => Date.now() }) {
+  constructor({ db, embeddings, config, fetchImpl, now = () => Date.now() }) {
     this.db = db
     this.embeddings = embeddings
     this.config = config
     this.now = now
+    this.db.clock = now
+    this.ai = new Intelligence(this, fetchImpl)
   }
 
   toKettuEntry(row) {
@@ -181,27 +180,86 @@ export class HybridMemoryService {
   }
 
   getStatus() {
-    const { counts, trashCount, embeddedCount } = this.db.countsByLayer(
-      this.embeddings?.model ?? null, this.embeddings?.dimensions ?? null,
-    )
+    const scopes = this.db.db
+      .prepare('SELECT scope_key FROM ai_policy')
+      .all()
+      .filter((r) => this.ai.policy(r.scope_key).enabled.includes('embedding'))
+    const cloud = scopes.length ? this.ai.pool.status('embedding') : null
+    const {
+      counts,
+      trashCount,
+      embeddedCount: legacyCount,
+    } = this.db.countsByLayer(this.embeddings?.model ?? null, this.embeddings?.dimensions ?? null)
     const total = counts.global + counts.project + counts.bot
-    const modeLabel = this.embeddings?.enabled
-      ? `Hybrid FTS5 + Vector (${this.embeddings.model}, ${embeddedCount}/${total} embedded)`
-      : 'FTS5 BM25 (CJK-aware)'
+    const embeddedCount = cloud
+      ? this.db.db
+          .prepare(
+            `SELECT count(*) AS n FROM memories m JOIN ai_allowed a ON m.pk=a.pk
+       WHERE embedding_model=? AND m.version=a.version AND embedding_version=m.version AND is_protected=0
+       AND archived_at IS NULL AND deleted_at IS NULL AND scope_key IN (SELECT value FROM json_each(?))`,
+          )
+          .get(this.ai.pool.vectorId, JSON.stringify(scopes.map((s) => s.scope_key))).n
+      : legacyCount
+    const modeLabel = cloud
+      ? `Hybrid FTS5 + Vector (${scopes.length} scopes, ${embeddedCount} embedded)`
+      : this.embeddings?.enabled
+        ? `Hybrid FTS5 + Vector (${this.embeddings.model}, ${embeddedCount}/${total} embedded)`
+        : 'FTS5 BM25 (CJK-aware)'
     return {
       healthy: true,
       version: pkg.version,
       apiVersion: 1,
       autoPurge: Boolean(this.config.autoPurge),
-      embeddingMode: this.config.embedding?.mode ?? 'off',
-      embeddingState: this.embeddings?.enabled ? this.embeddings.state ?? 'untested' : 'off',
+      embeddingMode: cloud ? 'remote' : (this.config.embedding?.mode ?? 'off'),
+      embeddingState: cloud
+        ? cloud.state
+        : this.embeddings?.enabled
+          ? (this.embeddings.state ?? 'untested')
+          : 'off',
       summary: `${modeLabel} · ${total} active, ${trashCount} in trash`,
       counts,
       trashCount,
       embeddedCount,
-      embeddingEnabled: Boolean(this.embeddings?.enabled),
-      embeddingModel: this.embeddings?.model ?? null,
+      ...(cloud ? { smartScopeCount: scopes.length } : {}),
+      embeddingEnabled: Boolean(cloud || this.embeddings?.enabled),
+      embeddingModel: cloud?.model ?? this.embeddings?.model ?? null,
     }
+  }
+
+  async intelligent(action, payload) {
+    const scope = validateScope(payload?.scope)
+    try {
+      return await this.ai.handle(action, scopeKeyOf(scope), scope, payload)
+    } catch (err) {
+      if (err instanceof ModelError) return { ok: false, issue: err.code }
+      throw err
+    }
+  }
+
+  manage(action, payload) {
+    const key = scopeKeyOf(validateScope(payload?.scope))
+    if (payload.id !== undefined) validateId(payload.id)
+    if (payload.ref !== undefined) validateId(payload.ref?.id)
+    if (payload.peer !== undefined) validateId(payload.peer?.id)
+    return new Organizer(this, key).dispatch(action, payload)
+  }
+
+  maintain(onError) {
+    const results = []
+    for (const { scope_key: key } of this.db.db
+      .prepare('SELECT scope_key FROM organization')
+      .all()) {
+      try {
+        const org = new Organizer(this, key)
+        const policy = org.policy()
+        if (!policy.autoMerge && !policy.autoArchive && !policy.autoCleanup) continue
+        results.push(this.db.transaction(() => org.execute(org.plan(org.policy()))))
+      } catch (err) {
+        if (!onError) throw err
+        onError(err)
+      }
+    }
+    return results
   }
 
   getSessionContext(payload) {
@@ -214,7 +272,10 @@ export class HybridMemoryService {
         ? Math.min(payload.maxBytes, 64_000)
         : 12_000
 
-    const { rows, total } = this.db.listActiveByScope(scopeKey, 0, LIMITS.maxSessionContextEntries)
+    const org = new Organizer(this, scopeKey)
+    const { rows, total } = this.db.readAt(org.now, () =>
+      org.context(LIMITS.maxSessionContextEntries),
+    )
     const entries = []
     let usedBytes = 0
     for (const row of rows) {
@@ -256,9 +317,14 @@ export class HybridMemoryService {
         ? Array.from(payload.query).slice(0, LIMITS.maxQueryChars).join('')
         : ''
 
+    const client = this.ai.client(scopeKey)
+    const privateQuery =
+      client?.scoped &&
+      typeof payload.query === 'string' &&
+      (blockedText(payload.query) || this.ai.containsKey(payload.query))
     const result = await hybridSearch({
       db: this.db,
-      embeddings: this.embeddings,
+      embeddings: privateQuery ? null : client,
       scopeKey,
       query,
       offset,
@@ -266,10 +332,13 @@ export class HybridMemoryService {
     })
 
     return {
-      items: this.db.activePage(scopeKey, result.rows).map((row) => this.toKettuEntry(row)),
+      items: result.rows.map((row) => this.toKettuEntry(row)),
       hasMore: result.hasMore,
       total: result.total,
       mode: result.mode,
+      ...(privateQuery || client?.fallback
+        ? { fallback: privateQuery ? 'private' : client.fallback }
+        : {}),
     }
   }
 
@@ -284,7 +353,9 @@ export class HybridMemoryService {
     const scopeKey = scopeKeyOf(validateScope(payload?.scope))
     const row = this.db.getRow(scopeKey, validateId(payload?.id))
     if (!row) throw new MemoryServiceError('not_found', 'Refresh the list', 404)
-    return { items: similarItems(this.db, row, this.embeddings) }
+    return {
+      items: this.db.readAt(this.now(), () => similarItems(this.db, row, this.ai.client(scopeKey))),
+    }
   }
 
   async create(payload) {
@@ -295,7 +366,7 @@ export class HybridMemoryService {
     return this.write(payload, 'update')
   }
 
-  async write(payload, mode, deletedAt = null) {
+  async write(payload, mode, deletedAt = null, properties = null) {
     const scope = validateScope(payload?.scope)
     const scopeKey = scopeKeyOf(scope)
     const draft = validateDraft(payload?.draft)
@@ -305,11 +376,21 @@ export class HybridMemoryService {
         ? generateEntryId(draft.title, this.db, scopeKey)
         : validateId(payload.id)
     const before = this.db.getRow(scopeKey, id, true)
-    if (mode === 'update' && (!before || before.deleted_at !== null)) {
+    if (
+      mode === 'update' &&
+      (!before || before.deleted_at !== null || before.archived_at !== null)
+    ) {
       return { ok: false, code: 'not_found', message: 'Memory entry not found' }
     }
-    if (before && (mode === 'create' || before.deleted_at !== null)) {
-      return { ok: false, code: 'duplicate', message: 'ID already exists in memory or trash' }
+    if (
+      before &&
+      (mode === 'create' || before.deleted_at !== null || before.archived_at !== null)
+    ) {
+      return {
+        ok: false,
+        code: 'duplicate',
+        message: 'ID already exists in memory, archive or trash',
+      }
     }
     const now = this.now()
     const createdAt = validateTime('createdAt', payload.createdAt ?? now)
@@ -347,7 +428,15 @@ export class HybridMemoryService {
       const row = current
         ? this.db.updateEntry({ ...data, existing: current })
         : this.db.insertEntry(data)
+      // Imports may initialize new entries. Existing local safeguards win on overwrite.
+      if (!current && properties) {
+        const { manualScore = null, protected: guard = false, expiresAt = null } = properties
+        this.db.db
+          .prepare('UPDATE memories SET manual_score=?,is_protected=?,expires_at=? WHERE pk=?')
+          .run(manualScore, +guard, expiresAt, row.pk)
+      }
       if (deletedAt !== null) this.db.softDelete(scopeKey, id, deletedAt, data.maxRevisions)
+      else if (this.ai.hasAuth && !this.ai.legacy) this.ai.enqueue(this.db.getRow(scopeKey, id))
       return {
         ok: true,
         entry: this.toKettuEntry(row),
@@ -375,6 +464,7 @@ export class HybridMemoryService {
       projectName: row.project_name,
       botId: row.bot_id,
       botName: row.bot_name,
+      cleaned: row.cleaned_at != null,
       deletedAt: Number(row.deleted_at),
       version: Number(row.version),
       entry: this.toKettuEntry(row),
@@ -401,6 +491,7 @@ export class HybridMemoryService {
   restoreTrash(target) {
     return this.withTrashItem(target, (key, id) => {
       const row = this.db.restoreFromTrash(key, id, this.now(), this.config.maxRevisionsPerEntry)
+      new Organizer(this, key).log('trashRestore', row)
       return { ok: true, entry: this.toKettuEntry(row) }
     })
   }
@@ -437,6 +528,19 @@ export class HybridMemoryService {
     for (const item of entries) {
       try {
         validateId(item?.id)
+        if (item.archivedAt != null || item.cleanedAt != null)
+          throw new MemoryServiceError('invalid_params', 'Restore managed records from a snapshot')
+        const properties = ['manualScore', 'protected', 'expiresAt'].some((k) =>
+          Object.hasOwn(item, k),
+        )
+          ? item
+          : null
+        if (properties)
+          validateProperties(
+            item.manualScore ?? null,
+            item.protected === undefined ? false : item.protected,
+            item.expiresAt ?? null,
+          )
         const deletedAt = item.deletedAt == null ? null : validateTime('deletedAt', item.deletedAt)
         const result = await this.write(
           {
@@ -449,6 +553,7 @@ export class HybridMemoryService {
           },
           overwrite ? 'overwrite' : 'create',
           deletedAt,
+          properties,
         )
         if (!result.ok) skipped++
         else if (result.replaced) updated++
@@ -461,8 +566,8 @@ export class HybridMemoryService {
     return { created, updated, skipped, errors }
   }
 
-  exportEntries({ includeDeleted = false } = {}) {
-    return this.db.exportAll(includeDeleted).map((row) => ({
+  exportEntries({ includeDeleted = false, includeArchived = false } = {}) {
+    return this.db.exportAll(includeDeleted, includeArchived).map((row) => ({
       scope:
         row.layer === 'global'
           ? { layer: 'global' }
@@ -470,6 +575,12 @@ export class HybridMemoryService {
             ? { layer: 'project', projectKey: row.project_key, projectName: row.project_name }
             : { layer: 'bot', botId: row.bot_id, botName: row.bot_name },
       deletedAt: row.deleted_at ?? null,
+      archivedAt: row.archived_at,
+      archiveReason: row.archive_reason,
+      cleanedAt: row.cleaned_at,
+      protected: !!row.is_protected,
+      manualScore: row.manual_score,
+      expiresAt: row.expires_at,
       version: Number(row.version),
       ...this.toKettuEntry(row),
     }))

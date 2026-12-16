@@ -1,21 +1,30 @@
-# 接口边界与路线图 / Roadmap
+# 记忆整理与后续计划 / Roadmap
 
-以下版本仅为讨论顺序，无发布日期承诺。不得以真实记忆开展自动合并、自动裁决或淘汰实验。先在合成数据和可回滚副本上验收。
+0.2.1 包含记忆合并、重要性评分、冲突核对和过期管理。部署、升级和回退见 [README](README.md) 与 [操作指南](OPERATIONS.md)。请用合成数据或可回滚的副本演练，升级前创建独立快照。
 
-## 0.2.0 范围
+## 可选的云端智能
 
-Kettu 0.1.77 的 memoryBackend 提供 getStatus、getSessionContext、list、get、create、update、delete，作用域为 global、project、bot。标题、描述、正文上限为 80、200、8000 个字符，list 查询最多 200 个字符，每页最多 100 条。会话启动时仅获得 scope、maxBytes 和可选 projectName，按更新时间在预算内返回最多 200 条摘要。宿主上下文时限 1.5 秒，状态 5 秒。插件请求分别限 1.2 秒和 4 秒。仅申请 network.custom。
+0.2.1 支持[按范围授权的云端智能](docs/ai-setup.md)。模型负责语义检索、关系建议、评分参考和按需生成摘要。建议需人工核对。下一步用真实网关测试同义改写、跨语言、冲突与并存，按标注样例评估准确率、延迟和费用，再考虑召回反馈与草稿编辑。
 
-同源管理页通过 POST /v1/memory/similar 传入 scope 和 id。仅比较同范围活跃记录，排除自身与回收站。最多 10 条，展示完全一致、规范化字符双字集合的 Dice 重叠度（源集合至少 5 个且分数 ≥ 0.80）或已存兼容向量的余弦值（≥ 0.93）。不发向量请求，不写入、合并或删除。阈值仅供初筛，短句、否定、数字和模板可能误判。RRF 用于检索排序，分值不表示概率。全范围扫描有延迟，参见 BENCHMARK.md。
+## 合并与评分
 
-## 未来验收 / Future acceptance criteria
+- **自动合并**按范围单独开启。以写入数据库的标题、描述、正文逐项相等为准。按已有合并来源、最近内容更新、较早入库的顺序选择保留项。跳过保护、手动评分、指定到期时间和有效忽略关系涉及的条目。已有关联来源的记录不会作为被合并项。
+- **人工核对**从活跃记忆详情查找相似项，最多显示 10 条。文本使用规范化字符双字的 Dice 重叠度，候选阈值 0.80。已有兼容向量的余弦值达到 0.93 也可以提示。向量相近本身无法触发合并。近似项手动合并要求双方至少 5 个双字且重叠度达到 0.80，或正文相同且至少 8 个字符。检测到冲突、数字或否定等敏感差异时限制合并。仍需核对两条原文和来源。
+- **恢复**保留项正文不改写。另一条原文、来源、修订与关联保存在归档中。恢复会解除关联、重建全文索引、清除到期时间并保护该条。写入时复核范围、数据库主键和版本，过期操作会被拒绝。
+- **重要性**基础 45 分。距内容更新不足 7、30、90 天分别加 15、10、5 分。长期偏好或约束词加 30 分，临时词减 20 分，二者同时出现时采用临时信号。可用 0–100 的整数覆盖。分数只影响会话启动时送入的摘要，按保护、分数、更新时间排序。关闭后恢复按最近更新排序。搜索依然采用原有的 FTS5 和可选向量排序。
 
-| 暂定 | 风险与边界 | 通过条件 |
-| --- | --- | --- |
-| v0.3 重复合并 | 相似内容可能对应不同主体、版本或否定含义。自动合并仅为未来独立自选功能。 | 默认仅预览差异和来源，同作用域逐项人工确认，写入前核对版本，遇并发变化拒绝，合成用例可完整撤销，跨范围写入为零。 |
-| v0.3 重要性 | 服务端评分会放大近期偏差和重复偏好。 | 显示理由，可手动纠正、关闭与保护。对照冷热样例和同义改写验证排序，不据评分删除或绕过字节预算。 |
-| v0.4 矛盾检测 | 时间变化、条件和否定容易误报。 | 同屏列出双方来源、日期和依据。以否定、条件变动、时间变化与无冲突对照组记录误报和漏报，允许忽略，不自动裁决。 |
-| v0.4 自动淘汰 | 沉默不代表失效，长期偏好需要保护。 | 先预览并归档，可恢复、可豁免，保护项和跨域项零误处置。自动清理必须另行授权并留审计，区别于用户已删除记录的回收站保留策略。 |
-| v0.5 随对话主动召回 | 启动钩子缺少当轮文本。用户会话 session.beforeSend 和 prompt.attach 不能保证每轮、Bot 或精确范围。读取内容需要高风险 sessions.content，摘要需 sessions.summary。 | 显式授权后才可试验。验证主体到范围的准确映射、最小摘要、字节与时限、来源标记和提示注入防护。拒绝授权、超时、映射不明时不附加、不阻塞、不外发。跨项目和 Bot 泄漏为零。 |
+## 冲突与过期管理
 
-Tentative only. v0.3 targets reversible, reviewed duplicate merges with any automation separately opt-in, and explainable, correctable importance ranking. v0.4 targets evidence-based conflict review and reversible archival with protected entries. Automated removal requires separate consent. v0.5 depends on host permissions and reliable scope mapping for conversational recall. Missing consent or ambiguous context must leave prompts unchanged. No new conversation permission is requested in 0.2.0.
+- **冲突**使用中英文规则识别肯定与否定、开关、明确赋值及部分数量差异。取标题、描述、正文各前 32 个分句，每句最多 240 个字符，长句跳过。每个事实值以代表记录参与比较，不穷举全部配对。条件、时间、转述、同义词和跨句推理会造成误报或漏报。可保留其中一条并归档另一条，或忽略这对。不会自动裁决。修改记录后重新核对。
+- **到期**按服务端时钟判断。显式时间优先，未指定时可按内容更新时间加 1–3650 天计算，0 表示不按年龄归档。一天固定为 24 小时。计算年龄时计入仍关联的完全相同来源中最新的内容更新时间，近似来源不延长保留期。单纯调分、调整保护不刷新内容日期。保护不影响用户主动发起的内容更新或删除。
+- **清理**仅将到期归档保留 1–3650 天后转入回收站，默认间隔 30 天，须单独开启。手动、冲突和合并归档均不参与。普通回收站的自动永久清除不处理这些自动移入的记录。需要释放存储空间时仍需手动确认永久清除。
+- **执行**服务每 10 分钟检查一次，先处理到期归档的清理，再处理活跃记录的过期或合并。每个范围每轮最多 100 个动作，任一写入失败则整批回滚。预览只反映下一轮。保存前重新计算并校验策略版本和下一轮动作。整理日志记录时间、动作和关联条目，不另存正文。大范围核对和预览可能占用服务线程。
+- **验证**见 server/test/organize.test.mjs。12 组明确矛盾和 15 组对照样例覆盖了否定、数值、环境、时间、条件和网址等。该固定集合通过不代表真实场景准确率。另有跨范围保护、恢复、并发版本、批次回滚、分数、快照和插件接口测试。
+
+## 宿主接口与后续计划
+
+Kettu 0.1.77 的 memoryBackend 提供 getStatus、getSessionContext、list、get、create、update、delete。范围为 global、project、bot。标题、描述、正文上限为 80、200、8000 个字符。list 查询最多 200 个字符，每页最多 100 条。会话启动时仅获得 scope、maxBytes 和可选 projectName，按字节预算返回最多 200 条摘要。插件对上下文和状态请求分别限时 1.2 秒和 4 秒。仅申请 network.custom。
+
+**随对话主动召回**仍待宿主支持。启动钩子缺少当前对话文本。session.beforeSend 和 prompt.attach 无法保证每轮、Bot 或精确范围。读取内容需要 sessions.content，摘要需 sessions.summary。后续需明确授权，并验证范围映射、最小摘要、来源和提示注入防护。拒绝授权、超时或映射不明时应保持原提示不变，不阻塞、不外发。
+
+Version 0.2.1 covers both planned milestones. Merging, expiry and cleanup are independently opt-in. Local conflict rules only suggest pairs for review. Conversational recall is tentative and depends on reliable host permissions and scope mapping. No conversation access has been added.

@@ -151,7 +151,7 @@ async function diagnose() {
   }
   const data = res.data || {}
   if (data.apiVersion !== 1 || !/^0\.2\.\d+$/.test(data.version)) {
-    const summary = '请先升级至 0.2.x 服务 / Requires server 0.2.x'
+    const summary = '请使用 0.2.x 服务，整理功能需 0.2.1 / Use server 0.2.x, 0.2.1 for organization'
     await setStatusSafe(summary)
     return { healthy: false, summary }
   }
@@ -292,7 +292,7 @@ kettu.on('view.data', async (req) => {
     return {
       id: item.trashId,
       title: String(entry.title || entry.id || 'Untitled').slice(0, 200),
-      subtitle: String(entry.description || entry.body || '').slice(0, 260),
+      subtitle: ((item.cleaned ? (isZh ? '过期清理 · ' : 'Expired · ') : '') + String(entry.description || entry.body || '')).slice(0, 260),
       badges: [{ text: scopeLabel.slice(0, 40), tone: 'info' }],
       end: formatShortDate(item.deletedAt),
       actions: [

@@ -21,6 +21,15 @@ export async function hybridSearch({
   embedTimeoutMs = 1500,
 }) {
   const cleaned = typeof query === 'string' ? query.trim() : ''
+  const vector =
+    cleaned && embeddings?.enabled ? await embeddings.embed(cleaned, embedTimeoutMs) : null
+  return db.readAt(db.clock(), () => {
+    const page = rank(db, scopeKey, cleaned, vector, embeddings, offset, limit)
+    return { ...page, rows: db.activePage(scopeKey, page.rows) }
+  })
+}
+
+function rank(db, scopeKey, cleaned, vector, embeddings, offset, limit) {
   if (!cleaned) {
     const { rows, total } = db.listActiveByScope(scopeKey, offset, limit)
     return {
@@ -33,7 +42,6 @@ export async function hybridSearch({
 
   // Do not retain documents across the external network request. Rank compact
   // identities only, then fetch the selected page with a version check.
-  const vector = embeddings?.enabled ? await embeddings.embed(cleaned, embedTimeoutMs) : null
   const ranks = new Map(db.searchFts(scopeKey, cleaned).map(({ pk }, i) => [pk, i + 1]))
   const keyword = cleaned.toLowerCase()
   const fused = []
@@ -50,14 +58,21 @@ export async function hybridSearch({
       row.id.toLowerCase().includes(keyword) ||
       row.description.toLowerCase().includes(keyword) ||
       row.body.toLowerCase().includes(keyword)
-    const similarity = vector && row.vector ? cosineSimilarity(vector, row.vector) : 0
+    const similarity =
+      vector && row.vector && (!embeddings.scoped || (!row.is_protected && row.allowed))
+        ? cosineSimilarity(vector, row.vector)
+        : 0
     if (!rank && !exact && similarity < MIN_VECTOR_SIMILARITY) continue
     const hit = {
       pk: row.pk,
       version: row.version,
       updatedAt: row.updated_at,
       similarity,
-      score: (rank ? 1 / (RRF_K + rank) : 0) + (exact ? 0.008 : 0) + (titleMatch ? 0.005 : 0),
+      score:
+        (row.id === cleaned ? 1 : 0) +
+        (rank ? 1 / (RRF_K + rank) : 0) +
+        (exact ? 0.008 : 0) +
+        (titleMatch ? 0.005 : 0),
     }
     if (similarity >= MIN_VECTOR_SIMILARITY) semantic.push(hit)
     fused.push(hit)

@@ -5,8 +5,11 @@ import { DatabaseSync, backup } from 'node:sqlite'
 
 process.umask(0o077)
 const [action, source, target, ...rest] = process.argv.slice(2)
-if (!source || rest.length || !(action === 'verify' ? !target :
-    ['backup', 'restore'].includes(action) && target)) {
+if (
+  !source ||
+  rest.length ||
+  !(action === 'verify' ? !target : ['backup', 'restore'].includes(action) && target)
+) {
   throw new Error('backup DB NEW_DIR | verify SNAPSHOT_DIR | restore SNAPSHOT_DIR NEW_DIR')
 }
 
@@ -16,19 +19,33 @@ function inspect(file) {
   }
   const db = new DatabaseSync(file, { readOnly: true })
   try {
-    const one = sql => db.prepare(sql).get()
-    if (one('PRAGMA integrity_check').integrity_check !== 'ok' ||
-        one('PRAGMA foreign_key_check') || one('PRAGMA user_version').user_version !== 1)
+    const one = (sql) => db.prepare(sql).get()
+    const schema = one('PRAGMA user_version').user_version
+    if (
+      one('PRAGMA integrity_check').integrity_check !== 'ok' ||
+      one('PRAGMA foreign_key_check') ||
+      ![1, 2].includes(schema)
+    )
       throw new Error('Invalid or unsupported database')
-    const scopes = db.prepare(`SELECT scope_key, count(*) AS entries,
-        sum(deleted_at IS NOT NULL) AS trash, sum(embedding IS NOT NULL) AS vectors
-        FROM memories GROUP BY scope_key ORDER BY scope_key`).all()
+    const active =
+      schema === 2 ? 'deleted_at IS NULL AND archived_at IS NULL' : 'deleted_at IS NULL'
+    const scopes = db
+      .prepare(
+        `SELECT scope_key, count(*) AS entries,
+        sum(deleted_at IS NOT NULL) AS trash,
+        ${schema === 2 ? 'sum(archived_at IS NOT NULL) AS archived,' : ''} sum(embedding IS NOT NULL) AS vectors
+        FROM memories GROUP BY scope_key ORDER BY scope_key`,
+      )
+      .all()
     const revisions = one('SELECT count(*) AS n FROM memory_revisions').n
     const indexed = one('SELECT count(*) AS n FROM memories_fts').n
-    if (indexed !== scopes.reduce((n, s) => n + s.entries - s.trash, 0) ||
-      one(`SELECT pk FROM memories WHERE deleted_at IS NULL
-           EXCEPT SELECT rowid FROM memories_fts LIMIT 1`)) throw new Error('FTS mismatch')
-    return { schema: 1, revisions, indexed, scopes }
+    if (
+      indexed !== scopes.reduce((n, s) => n + s.entries - s.trash - (s.archived ?? 0), 0) ||
+      one(`SELECT pk FROM memories WHERE ${active}
+           EXCEPT SELECT rowid FROM memories_fts LIMIT 1`)
+    )
+      throw new Error('FTS mismatch')
+    return { schema, revisions, indexed, scopes }
   } finally {
     db.close()
   }

@@ -1,0 +1,769 @@
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  ModelPool,
+  ModelError,
+  roles,
+  chatRequest,
+  probeState,
+  probeQuestions,
+  digest,
+  modelConfig,
+} from './models.mjs'
+import {
+  candidates,
+  eligible,
+  blockedText,
+  excerpt,
+  truncated,
+  judgmentRequest,
+  reportFor,
+  verifyDraft,
+} from './judgment.mjs'
+import { encodeVector, buildEmbeddingText } from './embeddings.mjs'
+import { Organizer, MemoryServiceError } from './organize.mjs'
+import { importance, reference } from './rules.mjs'
+
+const assert = (ok) => {
+  if (!ok) throw new MemoryServiceError('invalid_params', 'Invalid AI parameters')
+}
+const check = (ok) => {
+  if (!ok) throw new MemoryServiceError('conflict', 'Refresh and review this scope again', 409)
+}
+const active = 'deleted_at IS NULL AND archived_at IS NULL'
+const day = (time) => new Date(time).toISOString().slice(0, 10)
+const tokens = (n) => (Number.isSafeInteger(n) && n > 0 && n < 1e8 ? n : 0)
+const probePair = { A: '示例项目从周三发布。', B: '示例项目改为周五发布。' }
+
+export class Intelligence {
+  constructor(service, fetchImpl) {
+    this.service = service
+    this.db = service.db
+    this.sql = this.db.db
+    this.now = service.now
+    this.closed = false
+    this.legacy = !!service.embeddings?.enabled
+    this.hasAuth = !!service.config.apiToken
+    this.requests = new Map()
+    this.drafts = new Map()
+    const config = structuredClone(service.config.ai || modelConfig({}))
+    for (const provider of Object.values(config.providers)) {
+      if (provider.key && provider.key === service.config.apiToken)
+        provider.issue = 'invalid_config'
+    }
+    this.pool = new ModelPool(config, {
+      fetchImpl,
+      now: this.now,
+      charge: (key, role, start) => {
+        const result = this.sql
+          .prepare(
+            `INSERT INTO ai_usage(day,scope_key,role,calls) VALUES (?,?,?,1)
+          ON CONFLICT(day,scope_key,role) DO UPDATE SET calls=calls+1 WHERE calls<?`,
+          )
+          .run(day(start), key, role, this.pool.config.limit)
+        if (!result.changes) throw new ModelError('budget')
+      },
+      record: (key, role, usage, failed, ms, start) => {
+        if (this.closed) return
+        this.sql
+          .prepare(
+            `UPDATE ai_usage SET input=input+?,output=output+?,failed=failed+?,ms=ms+?
+          WHERE day=? AND scope_key=? AND role=?`,
+          )
+          .run(
+            tokens(usage?.input_tokens ?? usage?.prompt_tokens ?? usage?.total_tokens),
+            tokens(usage?.output_tokens ?? usage?.completion_tokens),
+            +failed,
+            ms,
+            day(start),
+            key,
+            role,
+          )
+      },
+    })
+    this.restoreDimensions()
+  }
+
+  // Prevent the first response after a restart from silently mixing incompatible vectors.
+  restoreDimensions() {
+    const sample = this.sql
+      .prepare(
+        `SELECT length(embedding) AS bytes FROM memories
+      WHERE embedding_model=? AND embedding_version=version AND length(embedding) BETWEEN 4 AND 32768
+      AND length(embedding)%4=0 AND ${active} AND is_protected=0 ORDER BY pk LIMIT 1`,
+      )
+      .get(this.pool.vectorId)
+    this.pool.dimensions = sample ? sample.bytes / 4 : null
+  }
+
+  policy(key) {
+    const raw = this.sql.prepare('SELECT * FROM ai_policy WHERE scope_key=?').get(key)
+    const selected = raw ? JSON.parse(raw.roles) : []
+    const configured = selected.filter((role) => this.pool.status(role).ready)
+    const changed = raw && raw.signature !== this.pool.signature(selected)
+    const enabled =
+      this.hasAuth && !this.legacy && !changed
+        ? configured.filter((role) => role !== 'chat' || configured.includes('decision'))
+        : []
+    return {
+      revision: raw?.revision ?? 0,
+      selected,
+      enabled,
+      changed: !!changed,
+      paused: !!raw?.paused,
+    }
+  }
+
+  cancel(key) {
+    for (const [id, v] of this.drafts) if (v.key === key) this.drafts.delete(id)
+    for (const [controller, scope] of this.requests) if (scope === key) controller.abort()
+  }
+
+  close() {
+    this.closed = true
+    for (const controller of this.requests.keys()) controller.abort()
+    this.drafts.clear()
+  }
+
+  async call(key, role, payload, timeout, revision, probe = false, validate = null) {
+    const allowed = () => {
+      const p = this.policy(key)
+      return p.revision === revision && (probe || p.enabled.includes(role))
+    }
+    if (this.closed || !this.hasAuth || this.legacy || !allowed()) throw new ModelError('cancelled')
+    const ctrl = new AbortController()
+    this.requests.set(ctrl, key)
+    try {
+      const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(timeout)])
+      const result = await this.pool.call(key, role, payload, signal, probe, validate)
+      if (this.closed || !allowed()) throw new ModelError('cancelled')
+      return result
+    } finally {
+      this.requests.delete(ctrl)
+    }
+  }
+
+  containsKey(text) {
+    const keys = [
+      this.service.config.apiToken,
+      ...Object.values(this.pool.config.providers).map((p) => p.key),
+    ]
+    return keys.some((secret) => secret && text.includes(secret))
+  }
+
+  canSend(row) {
+    return eligible(row) && !this.containsKey(buildEmbeddingText(row))
+  }
+
+  client(key) {
+    if (this.legacy) return this.service.embeddings
+    const p = this.policy(key)
+    if (!p.enabled.includes('embedding')) return null
+    const model = this.pool.vectorId
+    const client = {
+      enabled: true,
+      model,
+      dimensions: this.pool.dimensions,
+      scoped: true,
+      allowed: (row) => this.allowed(row),
+      embed: async (text) => {
+        if (blockedText(text) || this.containsKey(text)) {
+          client.fallback = 'private'
+          return null
+        }
+        const row = this.sql
+          .prepare(`SELECT 1 FROM memories WHERE scope_key=? AND id=?`)
+          .get(key, text)
+        if (row) {
+          client.fallback = 'exact'
+          return null
+        }
+        if (
+          !this.sql
+            .prepare(
+              `SELECT 1 FROM recalled WHERE scope_key=? AND embedding_model=?
+          AND embedding_version=version AND is_protected=0 AND pk IN (SELECT pk FROM ai_allowed) LIMIT 1`,
+            )
+            .get(key, model)
+        ) {
+          client.fallback = 'unindexed'
+          return null
+        }
+        try {
+          return await this.call(key, 'embedding', { input: text }, 500, p.revision)
+        } catch (e) {
+          client.fallback = e.code || 'offline'
+          return null
+        }
+      },
+    }
+    return client
+  }
+
+  allowed(row) {
+    return !!this.sql
+      .prepare('SELECT 1 FROM ai_allowed WHERE pk=? AND version=?')
+      .get(row.pk, row.version)
+  }
+
+  enqueue(row, policy = this.policy(row.scope_key)) {
+    if (!policy.enabled.length || !this.canSend(row)) return
+    this.sql
+      .prepare('INSERT OR REPLACE INTO ai_allowed(pk,version) VALUES(?,?)')
+      .run(row.pk, row.version)
+    const insert = this.sql.prepare(`INSERT OR IGNORE INTO ai_jobs(pk,kind,version,revision,run_at)
+      VALUES(?,?,?,?,?)`)
+    for (const kind of policy.enabled) {
+      if (kind === 'chat') continue
+      if (
+        kind === 'embedding' &&
+        row.embedding_model === this.pool.vectorId &&
+        row.embedding_version === row.version
+      )
+        continue
+      insert.run(row.pk, kind, row.version, policy.revision, this.now())
+    }
+  }
+
+  // Deliberately no external calls from SQL transactions, write requests or session startup.
+  async tick() {
+    if (this.closed || this.busy || !this.hasAuth || this.legacy) return false
+    const job = this.sql
+      .prepare(
+        `SELECT j.*,m.scope_key FROM ai_jobs j JOIN memories m ON m.pk=j.pk
+      JOIN ai_policy a ON a.scope_key=m.scope_key AND a.revision=j.revision
+      WHERE a.paused=0 AND j.run_at<=? ORDER BY j.run_at, j.kind='decision', j.pk LIMIT 1`,
+      )
+      .get(this.now())
+    if (!job) return false
+    const key = job.scope_key,
+      args = [job.pk, job.kind, job.version, job.revision]
+    const policy = this.policy(key)
+    const del = () =>
+      this.sql
+        .prepare('DELETE FROM ai_jobs WHERE pk=? AND kind=? AND version=? AND revision=?')
+        .run(...args)
+    const get = () =>
+      this.sql
+        .prepare(`SELECT * FROM memories WHERE pk=? AND version=? AND scope_key=? AND ${active}`)
+        .get(job.pk, job.version, key)
+    const row = get()
+    if (!this.canSend(row) || !this.allowed(row)) {
+      del()
+      return true
+    }
+    if (!policy.enabled.includes(job.kind)) {
+      this.sql
+        .prepare('UPDATE ai_jobs SET run_at=?,issue=? WHERE pk=? AND kind=?')
+        .run(this.now() + 60000, 'unconfigured', job.pk, job.kind)
+      return true
+    }
+    this.busy = true
+    try {
+      if (job.kind === 'embedding') {
+        const vector = await this.call(
+          key,
+          'embedding',
+          { input: buildEmbeddingText(row) },
+          3500,
+          job.revision,
+        )
+        if (!this.closed && eligible(get()) && this.policy(key).revision === job.revision) {
+          this.sql
+            .prepare(
+              `UPDATE memories SET embedding=?,embedding_version=version,embedding_model=?
+            WHERE pk=? AND version=?`,
+            )
+            .run(encodeVector(vector), this.pool.vectorId, job.pk, job.version)
+        }
+      } else {
+        const org = new Organizer(this.service, key)
+        const cancelled = () => {
+          if (this.closed) return true
+          const current = this.policy(key)
+          return (
+            current.paused ||
+            current.revision !== job.revision ||
+            !current.enabled.includes('decision')
+          )
+        }
+        const matches = await candidates(
+          this.db,
+          row,
+          policy.enabled.includes('embedding') ? this.pool.vectorId : null,
+          org.dismissed(),
+          (other) => this.canSend(other),
+          cancelled,
+        )
+        if (!matches || cancelled() || !this.canSend(get()) || !this.allowed(row)) return false
+        // The user may have protected, deleted, edited or dismissed a candidate during a yield.
+        const ignored = org.dismissed()
+        const peers = matches.filter(({ row: peer }) => {
+          const current = this.db.getRow(key, peer.id)
+          return (
+            current?.pk === peer.pk &&
+            current.version === peer.version &&
+            this.allowed(current) &&
+            this.canSend(current) &&
+            !ignored.has(Math.min(peer.pk, row.pk) + ':' + Math.max(peer.pk, row.pk))
+          )
+        })
+        const answers = await this.call(
+          key,
+          'decision',
+          judgmentRequest(row, peers),
+          5500,
+          job.revision,
+        )
+        if (!this.closed && eligible(get()) && this.policy(key).revision === job.revision) {
+          const report = reportFor(row, peers, answers)
+          this.sql
+            .prepare('INSERT OR REPLACE INTO ai_reports(pk,version,report,at) VALUES(?,?,?,?)')
+            .run(job.pk, job.version, JSON.stringify(report), this.now())
+        }
+      }
+      if (!this.closed) del()
+    } catch (e) {
+      if (this.closed) return false
+      const issue = e instanceof ModelError ? e.code : 'failed'
+      const now = this.now()
+      const wait = this.pool.status(job.kind).retryMs
+      const deferred = ['budget', 'cooldown', 'busy'].includes(issue)
+      const next =
+        issue === 'budget'
+          ? Date.parse(day(now)) + 86400000
+          : deferred
+            ? now + Math.max(wait, 5000)
+            : job.attempts >= 4
+              ? null
+              : now + Math.max(wait, 5000 * 2 ** job.attempts)
+      this.sql
+        .prepare(
+          `UPDATE ai_jobs SET attempts=attempts+?,run_at=?,issue=?
+        WHERE pk=? AND kind=? AND version=? AND revision=?`,
+        )
+        .run(deferred ? 0 : 1, next, issue, ...args)
+    } finally {
+      this.busy = false
+    }
+    return true
+  }
+
+  status(key) {
+    const p = this.policy(key)
+    const counts = this.sql
+      .prepare(
+        `SELECT count(*) AS total,
+      count(*) FILTER(WHERE embedding_model=? AND embedding_version=version AND is_protected=0 AND pk IN (SELECT pk FROM ai_allowed)) AS indexed,
+      count(*) FILTER(WHERE is_protected=1) AS protected
+      FROM memories WHERE scope_key=? AND ${active}`,
+      )
+      .get(this.pool.vectorId, key)
+    if (!p.enabled.includes('embedding')) counts.indexed = 0
+    const queue = this.sql
+      .prepare(
+        `SELECT count(*) FILTER(WHERE run_at IS NOT NULL) AS pending,
+       count(*) FILTER(WHERE run_at IS NULL) AS failed,
+       count(*) FILTER(WHERE issue IS NOT NULL AND run_at IS NOT NULL) AS retrying
+       FROM ai_jobs j JOIN memories m ON j.pk=m.pk WHERE m.scope_key=?`,
+      )
+      .get(key)
+    const usage = this.sql
+      .prepare('SELECT role,calls,failed,input,output,ms FROM ai_usage WHERE day=? AND scope_key=?')
+      .all(day(this.now()), key)
+    const models = roles.map((r) => this.pool.status(r))
+    // A count, max PK and version sum can be identical for two different backfill sets.
+    const inventory = createHash('sha256')
+    for (const row of this.sql
+      .prepare(
+        `SELECT pk,version,is_protected FROM memories WHERE scope_key=? AND ${active} ORDER BY pk`,
+      )
+      .iterate(key))
+      inventory.update(JSON.stringify([row.pk, row.version, row.is_protected]))
+    const proof = digest([key, p.revision, this.pool.signature(roles), inventory.digest('hex')])
+    const changes = this.sql
+      .prepare(
+        `SELECT c.id,c.effective,a.id AS priorId,b.id AS latestId,a.title AS prior,b.title AS latest
+      FROM ai_changes c JOIN memories a ON a.pk=c.prior JOIN memories b ON b.pk=c.latest
+      WHERE a.scope_key=? AND b.scope_key=? ORDER BY c.id DESC`,
+      )
+      .all(key, key)
+    const notes = this.sql
+      .prepare(
+        'SELECT m.id,m.pk,m.title,m.version FROM ai_notes n JOIN memories m ON n.pk=m.pk WHERE m.scope_key=?',
+      )
+      .all(key)
+    const scores = this.sql
+      .prepare(
+        'SELECT m.id,m.pk,m.title,m.version,s.value FROM ai_scores s JOIN memories m ON s.pk=m.pk WHERE m.scope_key=?',
+      )
+      .all(key)
+    const vectors = this.sql
+      .prepare(
+        "SELECT count(*) AS n FROM memories WHERE scope_key=? AND embedding_model LIKE 'khm:%'",
+      )
+      .get(key).n
+    return {
+      notes,
+      scores,
+      vectors,
+      policy: p,
+      legacy: this.legacy,
+      hasAuth: this.hasAuth,
+      counts,
+      queue,
+      models,
+      changes,
+      usage,
+      limit: this.pool.config.limit,
+      proof,
+    }
+  }
+
+  configure(key, payload) {
+    const selected = payload.roles
+    assert(
+      Array.isArray(selected) && selected.length <= 3 && new Set(selected).size === selected.length,
+    )
+    assert(selected.every((role) => roles.includes(role) && this.pool.status(role).ready))
+    assert(!selected.includes('chat') || selected.includes('decision'))
+    assert(!selected.length || (this.hasAuth && !this.legacy))
+    assert(payload.backfill === undefined || typeof payload.backfill === 'boolean')
+    assert(selected.length || !payload.backfill)
+    const changed = this.db.transaction(() => {
+      const previous = this.status(key)
+      check(previous.policy.revision === payload.revision)
+      if (selected.length) check(previous.proof === payload.proof)
+      if (
+        !payload.backfill &&
+        !previous.policy.changed &&
+        selected.length === previous.policy.selected.length &&
+        selected.every((role) => previous.policy.selected.includes(role))
+      )
+        return false
+      const revision = previous.policy.revision + 1
+      this.sql
+        .prepare(
+          `INSERT OR REPLACE INTO ai_policy(scope_key,revision,roles,signature,paused)
+        VALUES(?,?,?,?,?)`,
+        )
+        .run(
+          key,
+          revision,
+          JSON.stringify(selected),
+          this.pool.signature(selected),
+          Number(!!selected.length && previous.policy.paused),
+        )
+      this.sql
+        .prepare('DELETE FROM ai_allowed WHERE pk IN (SELECT pk FROM memories WHERE scope_key=?)')
+        .run(key)
+      this.sql
+        .prepare('DELETE FROM ai_jobs WHERE pk IN (SELECT pk FROM memories WHERE scope_key=?)')
+        .run(key)
+      this.sql
+        .prepare('DELETE FROM ai_reports WHERE pk IN (SELECT pk FROM memories WHERE scope_key=?)')
+        .run(key)
+      if (selected.length && payload.backfill === true) {
+        const cfg = this.policy(key)
+        for (const row of this.sql
+          .prepare(`SELECT * FROM memories WHERE scope_key=? AND ${active}`)
+          .iterate(key))
+          this.enqueue(row, cfg)
+      }
+      return true
+    })
+    if (changed) this.cancel(key)
+    return this.status(key)
+  }
+
+  review(key, { offset = 0, limit = 20 }) {
+    assert(
+      Number.isSafeInteger(offset) &&
+        offset >= 0 &&
+        Number.isInteger(limit) &&
+        limit > 0 &&
+        limit <= 50,
+    )
+    if (!this.policy(key).enabled.includes('decision')) return { items: [], total: 0 }
+    const ignored = new Organizer(this.service, key).dismissed()
+    const occupied = new Set(
+      this.sql
+        .prepare(
+          `SELECT m.pk FROM memories m JOIN ai_changes c ON m.pk=c.prior OR m.pk=c.latest WHERE m.scope_key=?`,
+        )
+        .all(key)
+        .map((r) => r.pk),
+    )
+    const query = ` FROM ai_reports r JOIN memories m ON r.pk=m.pk AND r.version=m.version
+        WHERE m.scope_key=? AND ${active} AND m.is_protected=0`
+    const total = this.sql.prepare('SELECT COUNT(*) AS n' + query).get(key).n
+    const items = this.sql
+      .prepare(
+        'SELECT m.*,r.report,r.at' + query + ' ORDER BY r.at DESC,m.pk DESC LIMIT ? OFFSET ?',
+      )
+      .all(key, limit, offset)
+      .map((row) => {
+        const { importance: rating, time, pairs } = JSON.parse(row.report)
+        const score = importance(row, this.now())
+        const suggested = Math.round(score.score * 0.7 + rating.score * 7.5)
+        const adopted = this.sql
+          .prepare('SELECT value FROM ai_scores WHERE pk=? AND version=?')
+          .get(row.pk, row.version)
+        const live = pairs.flatMap((pair) => {
+          const other = this.db.getRow(key, pair.ref.id)
+          if (
+            !eligible(other) ||
+            other.pk !== pair.ref.pk ||
+            other.version !== pair.ref.version ||
+            ignored.has(Math.min(other.pk, row.pk) + ':' + Math.max(other.pk, row.pk))
+          )
+            return []
+          return [
+            {
+              ...pair,
+              scheduled: occupied.has(other.pk) || occupied.has(row.pk),
+              title: other.title,
+              excerpt: excerpt(other),
+              truncated: truncated(other),
+            },
+          ]
+        })
+        return {
+          ref: reference(row),
+          title: row.title,
+          excerpt: excerpt(row),
+          truncated: truncated(row),
+          pairs: live,
+          time,
+          rating,
+          manual: row.manual_score !== null,
+          rule: score.score,
+          suggested,
+          adopted: adopted?.value ?? null,
+          at: row.at,
+        }
+      })
+    return { items, total }
+  }
+
+  pair(key, payload) {
+    const org = new Organizer(this.service, key)
+    const first = org.row(payload.ref),
+      second = org.row(payload.peer)
+    check(first.pk !== second.pk && this.canSend(first) && this.canSend(second))
+    check(this.allowed(first) && this.allowed(second))
+    check(!org.dismissed().has(Math.min(first.pk, second.pk) + ':' + Math.max(first.pk, second.pk)))
+    return [first, second]
+  }
+
+  async draft(key, payload) {
+    const p = this.policy(key)
+    check(
+      p.enabled.includes('decision') &&
+        p.enabled.includes('chat') &&
+        payload.revision === p.revision,
+    )
+    const [a, b] = this.pair(key, payload)
+    if (truncated(a) || truncated(b)) throw new ModelError('truncated')
+    const state = { A: excerpt(a), B: excerpt(b) }
+    const { draft, verify } = await this.call(
+      key,
+      'chat',
+      chatRequest(state),
+      8500,
+      p.revision,
+      false,
+      (draft) => ({
+        draft,
+        verify: verifyDraft(state, draft, (v) => blockedText(v) || this.containsKey(v)),
+      }),
+    )
+    this.pair(key, payload)
+    const answers = await this.call(key, 'decision', verify, 4500, p.revision)
+    this.pair(key, payload)
+    const ok = !draft.unresolved.length && Object.values(answers).every((v) => v >= 0.9)
+    const result = { facts: verify.state.facts, unresolved: draft.unresolved, ok }
+    if (ok) {
+      // One-use approvals are bound to the checked output, scope, records and opt-in revision.
+      const id = randomUUID()
+      for (const [k, v] of this.drafts) if (v.expires <= this.now()) this.drafts.delete(k)
+      if (this.drafts.size >= 64) this.drafts.delete(this.drafts.keys().next().value)
+      this.drafts.set(id, {
+        key,
+        payload: { ref: reference(a), peer: reference(b) },
+        revision: p.revision,
+        expires: this.now() + 600000,
+        body: result.facts.map((f) => f.text).join('\n'),
+      })
+      result.ticket = id
+    }
+    return result
+  }
+
+  applyDraft(key, scope, payload) {
+    const d = this.drafts.get(payload.ticket)
+    const p = this.policy(key)
+    check(
+      d &&
+        d.key === key &&
+        p.enabled.includes('chat') &&
+        p.revision === d.revision &&
+        d.expires > this.now(),
+    )
+    const [a, b] = this.pair(key, d.payload)
+    const now = this.now()
+    const entry = this.db.insertEntry({
+      scope,
+      id: 'summary-' + randomUUID(),
+      title: Array.from('核对摘要 · ' + a.title)
+        .slice(0, 80)
+        .join(''),
+      description: Array.from('A · ' + a.id + ' / B · ' + b.id)
+        .slice(0, 200)
+        .join(''),
+      body: d.body,
+      createdAt: now,
+      updatedAt: now,
+      maxRevisions: this.service.config.maxRevisionsPerEntry || 30,
+    })
+    this.sql.prepare('UPDATE memories SET is_protected=1 WHERE pk=?').run(entry.pk)
+    this.sql
+      .prepare('INSERT INTO ai_notes(pk,source_a,source_b) VALUES(?,?,?)')
+      .run(entry.pk, a.pk, b.pk)
+    this.drafts.delete(payload.ticket)
+    return { ref: reference(entry) }
+  }
+
+  async handle(action, key, scope, p) {
+    const policy = this.policy(key)
+    if (action === 'status') return this.status(key)
+    if (action === 'configure') return this.configure(key, p)
+    if (action === 'review') return this.review(key, p)
+    if (action === 'probe') {
+      assert(roles.includes(p.role))
+      const body =
+        p.role === 'embedding'
+          ? { input: probeState.text }
+          : p.role === 'decision'
+            ? { state: probeState, questions: probeQuestions }
+            : chatRequest(probePair)
+      const value = await this.call(
+        key,
+        p.role,
+        body,
+        9000,
+        policy.revision,
+        true,
+        p.role === 'chat' ? (draft) => verifyDraft(probePair, draft) : null,
+      )
+      return {
+        ok: true,
+        role: p.role,
+        dimensions: p.role === 'embedding' ? value.length : undefined,
+      }
+    }
+    if (action === 'draft') return this.draft(key, p)
+    if (action === 'discard') {
+      assert(typeof p.ticket === 'string')
+      const pending = this.drafts.get(p.ticket)
+      check(policy.revision === p.revision && (!pending || pending.key === key))
+      this.drafts.delete(p.ticket)
+      return { ok: true }
+    }
+    assert(
+      [
+        'apply',
+        'undoNote',
+        'score',
+        'schedule',
+        'undoChange',
+        'retry',
+        'pause',
+        'clearVectors',
+      ].includes(action),
+    )
+    return this.db.transaction(() => {
+      const org = new Organizer(this.service, key)
+      check(p.revision === policy.revision && this.policy(key).revision === p.revision)
+      if (action === 'apply') return this.applyDraft(key, scope, p)
+      if (action === 'undoNote') {
+        const row = org.row(p.ref)
+        check(!!this.sql.prepare('SELECT 1 FROM ai_notes WHERE pk=?').get(row.pk))
+        this.db.softDelete(key, row.id, this.now(), this.service.config.maxRevisionsPerEntry || 30)
+      } else if (action === 'score') {
+        const row = org.row(p.ref)
+        check(eligible(row) && row.manual_score === null)
+        if (p.undo === true) {
+          const expected = p.ref.value
+          if (expected !== undefined) assert(Number.isInteger(expected))
+          check(
+            this.sql
+              .prepare('DELETE FROM ai_scores WHERE pk=? AND version=? AND (? IS NULL OR value=?)')
+              .run(row.pk, row.version, expected ?? null, expected ?? null).changes === 1,
+          )
+        } else {
+          const report = this.sql
+            .prepare('SELECT report FROM ai_reports WHERE pk=? AND version=?')
+            .get(row.pk, row.version)
+          check(report && policy.enabled.includes('decision'))
+          const value = Math.round(
+            importance(row, this.now()).score * 0.7 +
+              JSON.parse(report.report).importance.score * 7.5,
+          )
+          check(value === p.value)
+          check(
+            this.sql
+              .prepare('INSERT OR IGNORE INTO ai_scores(pk,version,value) VALUES(?,?,?)')
+              .run(row.pk, row.version, value).changes === 1,
+          )
+        }
+      } else if (action === 'schedule') {
+        check(policy.enabled.includes('decision'))
+        const [prior, latest] = this.pair(key, p)
+        check(!truncated(prior) && !truncated(latest))
+        assert(
+          Number.isSafeInteger(p.effective) && p.effective > 0 && p.effective <= 8640000000000000,
+        )
+        check(
+          !this.sql
+            .prepare('SELECT id FROM ai_changes WHERE prior IN (?,?) OR latest IN (?,?)')
+            .get(prior.pk, latest.pk, prior.pk, latest.pk),
+        )
+        this.sql
+          .prepare('INSERT INTO ai_changes(prior,latest,effective) VALUES(?,?,?)')
+          .run(prior.pk, latest.pk, p.effective)
+        org.log('schedule', prior, latest)
+      } else if (action === 'undoChange') {
+        assert(Number.isSafeInteger(p.id))
+        check(
+          this.sql
+            .prepare(
+              `DELETE FROM ai_changes WHERE id=? AND prior IN
+          (SELECT pk FROM memories WHERE scope_key=?)`,
+            )
+            .run(p.id, key).changes === 1,
+        )
+        org.log('undoChange')
+      } else if (action === 'retry') {
+        this.sql
+          .prepare(
+            `UPDATE ai_jobs SET issue=NULL,attempts=0,run_at=? WHERE issue IS NOT NULL
+          AND pk IN (SELECT pk FROM memories WHERE scope_key=?)`,
+          )
+          .run(this.now(), key)
+      } else if (action === 'pause') {
+        assert(typeof p.paused === 'boolean')
+        this.sql.prepare('UPDATE ai_policy SET paused=? WHERE scope_key=?').run(+p.paused, key)
+      } else if (action === 'clearVectors') {
+        check(!policy.enabled.includes('embedding'))
+        this.sql
+          .prepare(
+            `UPDATE memories SET embedding=NULL,embedding_version=NULL,embedding_model=NULL
+          WHERE scope_key=? AND embedding_model LIKE 'khm:%'`,
+          )
+          .run(key)
+        this.restoreDimensions()
+      } else assert(false)
+      return { ok: true }
+    })
+  }
+}

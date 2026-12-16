@@ -1,8 +1,10 @@
-# Kettu Hybrid Memory 0.2.0
+# Kettu Hybrid Memory 0.2.1
 
-自建 Kettu 全局、项目和 Bot 记忆服务。SQLite FTS5 支持中文双字检索，可选本地或远程向量排序。管理页提供作用域搜索、只读相似提示、历史和回收站恢复。Kettu 插件需要另行安装，要求 Kettu ≥ 0.1.77。
+自建 Kettu 全局、项目和 Bot 记忆服务。SQLite FTS5 支持中文双字检索，默认基础模式，可按范围启用云端智能。管理页提供作用域搜索、合并与冲突核对、评分、归档和回收站恢复。Kettu 插件需要另行安装，要求 Kettu ≥ 0.1.77。
 
-Self-hosted Kettu memory backend with CJK-aware FTS5, optional reciprocal rank fusion, revision history, read-only similarity hints and trash restore. Requires a separate Tier 2 plugin. [Plugin guide / 插件指南](plugin/README.md) · [Operations / 迁移与恢复](OPERATIONS.md) · [Roadmap / 规划](ROADMAP.md)
+Self-hosted Kettu memory backend with CJK-aware FTS5, optional reciprocal rank fusion, revision history, importance ranking, conflict review, reversible merging and retention rules. Requires a separate Tier 2 plugin. [Plugin guide / 插件指南](plugin/README.md) · [Operations / 迁移与恢复](OPERATIONS.md) · [Roadmap / 规划](ROADMAP.md)
+
+[下载 0.2.1 服务端、插件和校验文件](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.1) · [升级与备份](OPERATIONS.md) · [可选的云端智能](docs/ai-setup.md)
 
 ## 本机安装 / Local installation
 
@@ -11,19 +13,63 @@ Self-hosted Kettu memory backend with CJK-aware FTS5, optional reciprocal rank f
 Verify the matching checksum in a clean directory before extraction. Use Node 24+ on macOS or Linux. Choose a free port. The example uses 18787 to avoid an existing server on the default 8787.
 
 ```sh
-shasum -a 256 -c kettu-hybrid-memory-0.2.0.tar.gz.sha256
-mkdir khm-020
-tar -xzf kettu-hybrid-memory-0.2.0.tar.gz -C khm-020
-cd khm-020
+shasum -a 256 -c kettu-hybrid-memory-0.2.1.tar.gz.sha256
+mkdir khm-021
+tar -xzf kettu-hybrid-memory-0.2.1.tar.gz -C khm-021
+cd khm-021
 npm run deploy -- --port 18787
 ```
 
 1. 首次启动生成 32 字节随机令牌，写入私有 `.env`。用本地可信编辑器取出 API_TOKEN 的值。不要贴进聊天、URL、日志或 shell 历史。重复启动沿用原值。只初始化可用 `npm run setup -- --port 18787`。
 2. 在同机访问 [管理页](http://127.0.0.1:18787/) 并验证登录。[/healthz](http://127.0.0.1:18787/healthz) 仅检查进程。管理页登录后可选 global、project 或 bot，搜索、核对相似项、展开历史、确认恢复。页面不提供永久清除。离开时锁定。
 3. 若使用配套插件 ZIP，先校验其 .sha256，解压到独立目录，确认根目录有 plugin.json，按宿主本地插件安装流程加载。在插件设置填写服务根地址和令牌。先核对认证状态、版本与数量，再决定是否在设置的记忆页选择目标层。旧配置和数据不会自动迁移。停止前台 Node 可用 Ctrl+C。
-4. 首次接入前阅读[备份与迁移](OPERATIONS.md)。升级请用新目录和快照。0.2.x 插件诊断要求 0.2.x 服务。请先升级服务。
+4. 首次接入前阅读[备份与迁移](OPERATIONS.md)。升级请用新目录和快照。0.2.1 插件可连接 0.2.0 服务使用原有功能。使用记忆整理功能请将服务端和插件一起升级到 0.2.1。
 
 Copy only the generated API_TOKEN value from the private .env file into the management page and Kettu settings. Open the base URL on the same device. Check status, counts and version before routing any layer in Settings › Memory. Keep the original server and plugin available through cutover. Stop foreground Node with Ctrl+C. Use a new deployment and the snapshot procedure for upgrades.
+
+## 云端智能 / Cloud intelligence
+
+基础模式无需模型。可选的云端智能提供语义检索、关系与评分建议、带引文的核对摘要和可撤销的生效时间。**在服务端私有 `.env` 设置 `AI_BASE_URL` 和 `AI_API_KEY`**，保留 `EMBEDDING_MODE=off`，更新服务后进入「智能设置」测试连接并按范围授权。插件无需模型密钥。默认不发送已有记忆，补建历史要额外勾选。分开接入、费用限制和撤销见[接入指南](docs/ai-setup.md)。
+
+Cloud intelligence is optional. Set the two gateway variables on the server, keep the legacy embedding client off, restart and grant access in **Intelligence** per scope. Existing records require explicit backfill. Session startup and writes never wait for cloud models.
+
+## 整理记忆 / Organize memories
+
+在浏览器打开服务根地址并登录，先选全局、项目或机器人。每个范围独立配置。**自动合并、自动归档和自动清理初始均关闭。**
+
+| 入口 | 可以做什么 |
+| --- | --- |
+| 活跃记忆 | 查看重要性得分及理由。填入 0–100 的整数覆盖评分，清空恢复自动评分。可设置本地到期时间、保护或手动归档。 |
+| 重复与冲突 | 查看两条原文、日期和来源。选保留哪条，另一条归档。忽略后，任一记录版本变化才会重新核对。相似项从活跃记忆详情进入。 |
+| 整理策略与记录 | 勾选规则并点「预览影响」。核对下一轮的数量、ID 和去向，选择只保存或同时执行。规则持续影响此范围的未来记录。可在这里关掉任一规则，查看最近 50 次操作。 |
+| 归档与回收站 | 归档不参与日常检索和会话上下文。恢复后清除原到期时间并自动保护。需要重新参与整理时，在活跃记忆中解除保护。 |
+
+**示例**　只希望临时安排到期后隐藏时，给这条记忆指定到期时间，单独启用自动归档，把未指定到期时间的天数保留为 0。若还希望 30 天后移到回收站，再单独启用清理。重要偏好可勾选保护。分数本身不会导致归档或清理。
+
+服务运行时每 10 分钟检查一次，每个范围每轮最多 100 条。自动合并仅处理标题、描述、正文完全一致的记录。手动评分或显式到期的记录不参与自动合并。到期判定优先使用指定时间，可选按上次内容更新时间计算。合并后按仍关联的完全相同记录中最近一次内容更新时间计算，指定到期时间优先。自动清理只把过期归档移入回收站，不永久删除。冲突检测使用本地规则，有误报和漏报，请核对后决定。详见[规则和边界](ROADMAP.md)。
+
+Open the server URL, select a scope and inspect a record to correct its score or protect it. Session ranking is enabled by default. Use **Review** for conflicts and exact duplicates, and **Rules & history** to preview automation. Merging, expiry and cleanup are individually opt-in. Cleanup sends expired archives to recoverable trash. Restoring protects the entry and clears its expiry. These features require the 0.2.1 server.
+
+## 直接使用 Docker 镜像 / Prebuilt image
+
+镜像支持 Linux amd64 和 arm64。首次部署可在新目录中使用 Docker 和 OpenSSL，无需在宿主机安装 Node。下例用独立数据卷，只监听本机的 18787 端口。请先确认容器名和卷名未被占用。升级旧服务请先阅读[操作指南](OPERATIONS.md)。
+
+```sh
+(
+  set -euC
+  umask 077
+  test ! -e .env || exit 1
+  secret=$(openssl rand -hex 32)
+  test "${#secret}" -eq 64
+  printf 'API_TOKEN=%s\n' "$secret" > .env
+  unset secret
+  docker run -d --name khm-021 --restart unless-stopped \
+    --env-file .env -p 127.0.0.1:18787:8787 -v khm-021-data:/data \
+    ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.1
+)
+```
+
+用 `.env` 中的 `API_TOKEN` 登录 [管理页](http://127.0.0.1:18787/)。保管好该文件和数据卷。远程访问请在可信反向代理上配置 HTTPS。修改环境变量后需用更新的配置重新创建容器并复用原卷。
 
 ## Docker Compose
 
@@ -56,7 +102,7 @@ For remote use terminate TLS on a trusted proxy at the origin root. Keep the ups
 
 一个令牌可读写、导出和删除所有作用域的数据与历史。范围筛选不提供账户隔离。不同信任边界请独立部署。服务接收记忆、来源、标识和查询。SQLite、快照、导出文件和导入日志均可能包含敏感信息。回收站默认不自动清理。修订记录默认每条最多保留 30 份，可调 MAX_REVISIONS_PER_ENTRY。永久清除会删除在线历史，介质、备份和提供方仍可能留存副本。
 
-One token grants administrative access to all scopes. Use separate deployments for unrelated users. Secure the data volume and backups. Optional embeddings transfer titles, descriptions, bodies and queries to the selected endpoint. Reindexing sends all active entries. See [operations](OPERATIONS.md) before enabling this.
+One token grants administrative access to all scopes. Use separate deployments for unrelated users. Secure the data volume and backups. Optional embeddings transfer titles, descriptions, bodies and queries to the selected endpoint. The legacy reindex command sends all active entries. The Intelligence panel scopes backfills separately. See [operations](OPERATIONS.md) before enabling this.
 
 ## Build and release
 

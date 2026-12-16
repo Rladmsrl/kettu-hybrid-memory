@@ -26,15 +26,24 @@
   </section>
   <p id="error" role="alert"></p>
   <div hidden id="library">
-    <h1 data-en="Memory library">记忆库</h1>
-    <p id="status"></p>
+    <div class="row heading"><div><h1 data-en="Memory library">记忆库</h1><p id="status"></p></div>
+      <div class="actions"><button id="ai" data-en="Intelligence">智能设置</button>
+      <button id="organize" data-en="Rules &amp; history">整理策略与记录</button></div>
+    </div>
+    <div id="notice" role="status"></div>
     <form id="filters">
       <select id="scope" aria-label="作用域 / Scope"></select>
-      <select id="view" aria-label="视图 / View"><option value="active" data-en="Active">活跃记忆</option><option value="trash" data-en="Trash">回收站</option></select>
+      <nav id="views" aria-label="记忆视图 / Views">
+        <button type="button" data-view="active" data-en="Active">活跃记忆</button>
+        <button type="button" data-view="review" data-en="Review">重复与冲突</button>
+        <button type="button" data-view="archives" data-en="Archive">归档</button>
+        <button type="button" data-view="trash" data-en="Trash">回收站</button>
+      </nav>
       <input id="query" type="search" aria-label="搜索 / Search" maxlength="200">
       <button class="primary" id="go" data-en="Search">搜索</button>
     </form>
-    <div class="columns">
+    <div hidden id="settings"></div>
+    <div class="columns" id="records">
       <section>
         <div class="row"><strong id="count"></strong><div><button id="prev" data-en="Previous">上一页</button> <button id="next" data-en="Next">下一页</button></div></div>
         <div id="items"></div>
@@ -43,5 +52,9 @@
     </div>
   </div>
 </main>
+<dialog id="confirm"><h2 id="confirm-title"></h2><p id="confirm-message"></p><div class="actions">
+  <button id="cancel" autofocus data-en="Cancel">取消</button>
+  <button id="accept" class="primary" data-en="Confirm">确认</button>
+</div></dialog>
 </body>
 </html>

@@ -300,13 +300,16 @@ test('plugin rejects empty health, false purge success, and remote HTTP before s
   assert.equal(calls, 2)
 })
 
-test('management resources are static and scope and similarity endpoints need a token', async t => {
+test('management resources are static and scope and similarity endpoints need a token', async (t) => {
   const srv = await startTestServer()
   t.after(srv.close)
   const home = await fetch(srv.baseUrl)
   assert.match(home.headers.get('content-security-policy'), /frame-ancestors 'none'/)
   assert.match(await home.text(), /Kettu Hybrid Memory/)
-  for (const [url, method] of [['/v1/scopes','GET'], ['/v1/memory/similar','POST']])
+  for (const [url, method] of [
+    ['/v1/scopes', 'GET'],
+    ['/v1/memory/similar', 'POST'],
+  ])
     assert.equal((await fetch(srv.baseUrl + url, { method })).status, 401)
   const scope = { layer: 'bot', botId: 'B' }
   for (const id of ['one', 'two']) await srv.service.create({ scope, id, draft: { title: 'text' } })
@@ -314,9 +317,14 @@ test('management resources are static and scope and similarity endpoints need a 
   const scopes = await fetch(srv.baseUrl + '/v1/scopes', { headers })
   assert.deepEqual((await scopes.json()).scopes, ['bot:B'])
   const result = await fetch(srv.baseUrl + '/v1/memory/similar', {
-    method: 'POST', headers, body: JSON.stringify({ scope, id: 'one' })
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ scope, id: 'one' }),
   })
-  assert.deepEqual((await result.json()).items.map(x => x.id), ['two'])
+  assert.deepEqual(
+    (await result.json()).items.map((x) => x.id),
+    ['two'],
+  )
 })
 
 test('plugin diagnoses setup, HTTP 401, timeout, old server and vector fallback without reflecting secrets', async () => {
@@ -326,13 +334,117 @@ test('plugin diagnoses setup, HTTP 401, timeout, old server and vector fallback 
     ['local', { status: 401, body: 'private' }, /Check API/],
     ['local', null, /timed out/],
     ['local', { status: 200, body: JSON.stringify(base) }, /0\.2\.x/],
-    ['local', { status: 200, body: JSON.stringify({ ...base, apiVersion: 1, version: '0.2.0',
-      embeddingState: 'degraded', embeddingEnabled: true, embeddedCount: 0 }) }, /Vector failed/],
+    [
+      'local',
+      {
+        status: 200,
+        body: JSON.stringify({
+          ...base,
+          apiVersion: 1,
+          version: '0.2.0',
+          embeddingState: 'degraded',
+          embeddingEnabled: true,
+          embeddedCount: 0,
+        }),
+      },
+      /Vector failed/,
+    ],
   ]) {
-    const plugin = loadKettuPluginSandbox({ serverUrl: url && 'http://127.0.0.1:1234', apiToken: 'private',
-      mockFetch: async () => { if (!response) throw new Error('timeout private'); return response } })
+    const plugin = loadKettuPluginSandbox({
+      serverUrl: url && 'http://127.0.0.1:1234',
+      apiToken: 'private',
+      mockFetch: async () => {
+        if (!response) throw new Error('timeout private')
+        return response
+      },
+    })
     await plugin.emit('settings.changed', {})
     assert.match(plugin.getStatusBanner(), match)
     assert.doesNotMatch(plugin.getStatusBanner(), /private/)
   }
+})
+
+test('authenticated organizer, Kettu context ordering, automatic cleanup and plugin restore', async (t) => {
+  const srv = await startTestServer()
+  t.after(srv.close)
+  let time = 1800000000000
+  srv.service.now = () => time
+  const plugin = loadKettuPluginSandbox({ serverUrl: srv.baseUrl, apiToken: srv.token })
+  const scope = { layer: 'global' }
+  async function call(action, payload = {}, status = 200) {
+    const response = await fetch(srv.baseUrl + '/v1/manage/' + action, {
+      method: 'POST',
+      headers:
+        status === 401
+          ? {}
+          : { authorization: 'Bearer ' + srv.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ scope, ...payload }),
+    })
+    assert.equal(response.status, status)
+    return response.json()
+  }
+  for (const action of [
+    'info',
+    'settings',
+    'review',
+    'archives',
+    'preview',
+    'save',
+    'run',
+    'edit',
+    'merge',
+    'resolve',
+    'restore',
+    'ignore',
+    'archive',
+    'compare',
+  ])
+    await call(action, {}, 401)
+  await call('constructor', {}, 400)
+  await call('settings', { scope: null }, 400)
+  await call('save', { policy: {} }, 400)
+  await call('edit', { ref: { id: 'bad\0id' } }, 400)
+  for (const [id, body] of [
+    ['a', '始终使用中文'],
+    ['b', '临时选择英文'],
+  ]) {
+    const out = await plugin.emit('memory.create', {
+      id,
+      scope,
+      draft: { title: '语言选择', body },
+    })
+    assert.ok(out.ok)
+    time++
+  }
+  const context = async () =>
+    (await plugin.emit('memory.getSessionContext', { scope, maxBytes: 4096 })).entries.map(
+      (e) => e.id,
+    )
+  assert.deepEqual(await context(), ['a', 'b'])
+  const { item } = await call('info', { id: 'b' })
+  await call('edit', { ref: item.ref, changes: { score: 100, expiresAt: time } })
+  assert.deepEqual(await context(), ['b', 'a'])
+  await call('archive', { ref: item.ref }, 409)
+  const policy = {
+    ...(await call('settings')).policy,
+    autoArchive: true,
+    autoCleanup: true,
+    cleanupDays: 1,
+  }
+  const { proof } = await call('preview', { policy })
+  await call('save', { policy, proof: 'bad' }, 409)
+  await call('save', { policy, proof, applyNow: true })
+  assert.equal((await call('archives')).total, 1)
+  assert.deepEqual(await context(), ['a'])
+  time += 86400000
+  srv.service.maintain()
+  const trash = await plugin.emit('view.data', { view: 'trash', locale: 'zh-CN' })
+  assert.match(trash.rows[0].subtitle, /过期清理/)
+  await plugin.emit('view.action', {
+    view: 'trash',
+    action: trash.rows[0].actions[0].id,
+    locale: 'zh-CN',
+  })
+  assert.deepEqual(await context(), ['b', 'a'])
+  assert.ok((await call('info', { id: 'b' })).item.protected)
 })
