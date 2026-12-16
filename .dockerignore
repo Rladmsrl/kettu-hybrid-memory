@@ -1,0 +1,16 @@
+**
+!package.json
+!LICENSE
+!server/src/config.mjs
+!server/src/db.mjs
+!server/src/embeddings.mjs
+!server/src/http.mjs
+!server/src/index.mjs
+!server/src/search.mjs
+!server/src/service.mjs
+!server/src/similar.mjs
+!server/web/index.html
+!server/web/app.js
+!server/web/app.css
+!scripts/reindex.mjs
+!scripts/snapshot.mjs

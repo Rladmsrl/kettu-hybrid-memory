@@ -1,0 +1,67 @@
+name: Approved release
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'After approval enter OWNER/REPO@vVERSION and choose that tag'
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency: release-${{ github.ref }}
+jobs:
+  check:
+    if: github.ref_type == 'tag' && inputs.confirm == format('{0}@{1}', github.repository, github.ref_name)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: |
+          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+          npm test
+          npm run bundle
+          cd dist && sha256sum -c *.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+  publish:
+    needs: check
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build from the exact source archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          (cd dist && sha256sum -c *.sha256)
+          mkdir src
+          tar -xzf dist/*.tar.gz -C src
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}" \
+            --metadata-file metadata.json --tag "$image" --push src
+          digest="$(jq -er '."containerimage.digest"' metadata.json)"
+          docker buildx imagetools inspect "$image@$digest"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --notes "Linux amd64 + arm64 · $image@$digest"

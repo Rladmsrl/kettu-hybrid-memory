@@ -1,0 +1,15 @@
+node_modules/
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.DS_Store
+
+dist/
+project-map.json
+.env.*
+!.env.example
+backups/
+*.db-journal
+*.sqlite*

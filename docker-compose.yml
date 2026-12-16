@@ -1,0 +1,22 @@
+services:
+  memory:
+    build: .
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"
+    environment:
+      API_TOKEN: "${API_TOKEN:?Run npm run setup first}"
+      AUTO_PURGE_TRASH: "${AUTO_PURGE_TRASH:-false}"
+      TRASH_RETENTION_DAYS: "${TRASH_RETENTION_DAYS:-90}"
+      MAX_REVISIONS_PER_ENTRY: "${MAX_REVISIONS_PER_ENTRY:-30}"
+      EMBEDDING_MODE: "${EMBEDDING_MODE:-off}"
+      EMBEDDING_BASE_URL: "${EMBEDDING_BASE_URL:-}"
+      EMBEDDING_API_KEY: "${EMBEDDING_API_KEY:-}"
+      EMBEDDING_MODEL: "${EMBEDDING_MODEL:-}"
+      EMBEDDING_TIMEOUT_MS: "${EMBEDDING_TIMEOUT_MS:-2500}"
+    volumes:
+      - ./data:/data

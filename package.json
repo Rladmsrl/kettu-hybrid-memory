@@ -1,0 +1,24 @@
+{
+  "name": "kettu-hybrid-memory",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "SQLite FTS5 + Vector RRF hybrid memory backend and Kettu Tier 2 memoryBackend plugin with soft-delete trash and revision history.",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "bundle": "node scripts/bundle.mjs",
+    "bench": "node scripts/benchmark.mjs",
+    "reindex": "node scripts/reindex.mjs",
+    "start": "node server/src/index.mjs",
+    "test": "node --test server/test/*.test.mjs",
+    "import:kettu": "node scripts/import-kettu-memories.mjs",
+    "setup": "node scripts/setup.mjs",
+    "deploy": "node scripts/setup.mjs start",
+    "backup": "node scripts/snapshot.mjs backup",
+    "restore": "node scripts/snapshot.mjs restore",
+    "verify:backup": "node scripts/snapshot.mjs verify"
+  },
+  "license": "MIT"
+}

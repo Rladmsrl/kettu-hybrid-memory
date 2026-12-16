@@ -1,0 +1,360 @@
+// Kettu Tier 2 QuickJS Memory Backend Plugin for kettu-hybrid-memory.
+// Implements all 7 `memory.*` hooks plus the declarative `trash` page view.
+
+const SESSION_CONTEXT_TIMEOUT_MS = 1200
+const STATUS_TIMEOUT_MS = 4000
+const CALL_TIMEOUT_MS = 12000
+
+async function readConnectionConfig() {
+  const rawUrl = await kettu.call('settings.get', 'serverUrl')
+  const token = await kettu.call('settings.secret', 'apiToken')
+  const baseUrl = typeof rawUrl === 'string' ? rawUrl.trim().replace(/\/+$/, '') : ''
+  const apiToken = typeof token === 'string' ? token.trim() : ''
+  if (!baseUrl || !apiToken) {
+    return {
+      ok: false,
+      code: 'needs_setup',
+      message: 'Please set both serverUrl and apiToken on the Hybrid Memory plugin page.',
+    }
+  }
+  if (
+    !/^(?:https:\/\/[^\s/?#@\\]+|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)(?:\/[^\s?#\\]*)?$/i.test(
+      baseUrl,
+    )
+  ) {
+    return { ok: false, code: 'needs_setup', message: 'Use HTTPS or a local loopback URL.' }
+  }
+  return { ok: true, baseUrl, apiToken }
+}
+
+function mapHttpErrorCode(status, bodyCode) {
+  if (bodyCode === 'conflict') return 'failed'
+  const valid = {
+    needs_setup: true,
+    auth_failed: true,
+    rate_limited: true,
+    quota_exceeded: true,
+    duplicate: true,
+    not_found: true,
+    read_only: true,
+    timeout: true,
+    invalid_response: true,
+    invalid_params: true,
+    failed: true,
+  }
+  if (typeof bodyCode === 'string' && valid[bodyCode]) return bodyCode
+  if (status === 401 || status === 403) return 'auth_failed'
+  if (status === 404) return 'not_found'
+  if (status === 409) return 'duplicate'
+  if (status === 429) return 'rate_limited'
+  if (status >= 400 && status < 500) return 'invalid_params'
+  return 'failed'
+}
+
+async function apiRequest(method, path, payload, timeoutMs) {
+  const cfg = await readConnectionConfig()
+  if (!cfg.ok) return cfg
+
+  const init = {
+    method,
+    headers: {
+      authorization: `Bearer ${cfg.apiToken}`,
+      accept: 'application/json',
+    },
+    timeoutMs: timeoutMs || CALL_TIMEOUT_MS,
+  }
+  if (payload !== undefined && method !== 'GET' && method !== 'HEAD') {
+    init.headers['content-type'] = 'application/json'
+    init.body = JSON.stringify(payload)
+  }
+
+  let res
+  try {
+    res = await kettu.call('network.fetch', `${cfg.baseUrl}${path}`, init)
+  } catch (err) {
+    const msg = String((err && err.message) || err || 'Network request failed')
+    const isTimeout = /timeout|timed out|abort/i.test(msg)
+    return {
+      ok: false,
+      code: isTimeout ? 'timeout' : 'failed',
+      message: isTimeout ? '连接超时 / Timeout' : '检查服务地址和网络权限 / Check URL and network permission',
+    }
+  }
+
+  if (!res || !Number.isInteger(res.status)) {
+    return { ok: false, code: 'invalid_response', message: 'Missing HTTP response status' }
+  }
+  if (res.status === 401 || res.status === 403)
+    return { ok: false, code: 'auth_failed', message: '请核对令牌 / Check API token' }
+  let parsed = null
+  if (res.body && res.body.length > 0) {
+    try {
+      parsed = JSON.parse(res.body)
+    } catch {
+      return {
+        ok: false,
+        code: 'invalid_response',
+        message: `Server returned non-JSON response (HTTP ${res.status})`,
+      }
+    }
+  }
+
+  if (res.status < 200 || res.status >= 300) {
+    return {
+      ok: false,
+      code: mapHttpErrorCode(res.status, parsed && parsed.code),
+      message:
+        (parsed && typeof parsed.message === 'string' && parsed.message.trim()) ||
+        `Memory server returned HTTP ${res.status}`,
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, code: 'invalid_response', message: 'Expected a JSON object' }
+  }
+  if (
+    path === '/v1/memory/status' &&
+    (typeof parsed.healthy !== 'boolean' ||
+      typeof parsed.summary !== 'string' ||
+      !parsed.summary.trim() ||
+      !['global', 'project', 'bot'].every(
+        (key) =>
+          parsed.counts && Number.isSafeInteger(parsed.counts[key]) && parsed.counts[key] >= 0,
+      ))
+  ) {
+    return { ok: false, code: 'invalid_response', message: 'Invalid memory server status' }
+  }
+  return { ok: true, data: parsed }
+}
+
+async function setStatusSafe(text) {
+  try {
+    await kettu.call('status.set', text ? String(text).slice(0, 120) : null)
+  } catch {
+    // Never let status banner update break memory calls.
+  }
+}
+
+async function diagnose() {
+  const res = await apiRequest('POST', '/v1/memory/status', {}, STATUS_TIMEOUT_MS)
+  if (!res.ok) {
+    const messages = {
+      needs_setup: '填写服务地址和令牌 / Set URL & token',
+      auth_failed: '认证失败，请核对令牌 / Check API token',
+      timeout: '连接超时 / Server timed out',
+      invalid_response: '响应异常，请核对版本与地址 / Check server version & URL',
+      not_found: '未找到接口 / Check URL & upgrade server',
+    }
+    const summary = messages[res.code] || '连接失败，检查服务及网络权限 / Check service & permission'
+    await setStatusSafe(summary)
+    return { healthy: false, summary }
+  }
+  const data = res.data || {}
+  if (data.apiVersion !== 1 || !/^0\.2\.\d+$/.test(data.version)) {
+    const summary = '请先升级至 0.2.x 服务 / Requires server 0.2.x'
+    await setStatusSafe(summary)
+    return { healthy: false, summary }
+  }
+  const hints = {
+    off: '关键词 / FTS5',
+    untested: '向量待验证 / Vector untested',
+    degraded: '向量降级，检查模型 / Vector failed, FTS5 available',
+    ready: '向量可用 / Vector ready',
+  }
+  const total = data.counts.global + data.counts.project + data.counts.bot
+  const coverage = data.embeddingEnabled ? ' · ' + data.embeddedCount + '/' + total : ''
+  const summary = ('v' + data.version + ' · ' + (hints[data.embeddingState] || 'FTS5') +
+    coverage + ' · ' + total + ' active' + (data.healthy ? '' : ' · 服务异常 / Unhealthy')).slice(0, 120)
+  await setStatusSafe(summary)
+  const out = {
+    healthy: data.healthy,
+    summary,
+  }
+  if (data.counts && typeof data.counts === 'object') {
+    out.counts = data.counts
+  }
+  return out
+}
+
+kettu.on('memory.getStatus', diagnose)
+
+kettu.on('memory.getSessionContext', async (payload) => {
+  const res = await apiRequest(
+    'POST',
+    '/v1/memory/session-context',
+    payload || {},
+    SESSION_CONTEXT_TIMEOUT_MS,
+  )
+  if (!res.ok) {
+    throw new Error(res.message)
+  }
+  const data = res.data || {}
+  return {
+    kind: 'entries',
+    entries: Array.isArray(data.entries) ? data.entries : [],
+    ...(typeof data.total === 'number' ? { total: data.total } : {}),
+  }
+})
+
+kettu.on('memory.list', async (payload) => {
+  const res = await apiRequest('POST', '/v1/memory/list', payload || {}, CALL_TIMEOUT_MS)
+  if (!res.ok) {
+    throw new Error(res.message)
+  }
+  const data = res.data || {}
+  return {
+    items: Array.isArray(data.items) ? data.items : [],
+    hasMore: Boolean(data.hasMore),
+    ...(typeof data.total === 'number' ? { total: data.total } : {}),
+    ...(data.mode === 'semantic' || data.mode === 'keyword' ? { mode: data.mode } : {}),
+  }
+})
+
+kettu.on('memory.get', async (payload) => {
+  const res = await apiRequest('POST', '/v1/memory/get', payload || {}, CALL_TIMEOUT_MS)
+  if (!res.ok) {
+    if (res.code === 'not_found') return null
+    throw new Error(res.message)
+  }
+  return res.data && res.data.entry ? res.data.entry : null
+})
+
+kettu.on('memory.create', async (payload) => {
+  const res = await apiRequest('POST', '/v1/memory/create', payload || {}, CALL_TIMEOUT_MS)
+  if (!res.ok) {
+    return { ok: false, code: res.code, message: res.message }
+  }
+  return res.data
+})
+
+kettu.on('memory.update', async (payload) => {
+  const res = await apiRequest('POST', '/v1/memory/update', payload || {}, CALL_TIMEOUT_MS)
+  if (!res.ok) {
+    return { ok: false, code: res.code, message: res.message }
+  }
+  return res.data
+})
+
+kettu.on('memory.delete', async (payload) => {
+  const res = await apiRequest('POST', '/v1/memory/delete', payload || {}, CALL_TIMEOUT_MS)
+  if (!res.ok) {
+    return { ok: false, code: res.code, message: res.message }
+  }
+  return res.data
+})
+
+kettu.on('settings.changed', async () => {
+  await diagnose()
+})
+
+function formatShortDate(ms) {
+  if (!ms || typeof ms !== 'number') return ''
+  try {
+    const d = new Date(ms)
+    const pad = (n) => (n < 10 ? `0${n}` : `${n}`)
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  } catch {
+    return ''
+  }
+}
+
+kettu.on('view.data', async (req) => {
+  if (!req || req.view !== 'trash') return undefined
+  const isZh = typeof req.locale === 'string' && req.locale.toLowerCase().startsWith('zh')
+  const limit = 25
+  const requested = Number(req.params && req.params.offset)
+  const offset = Number.isSafeInteger(requested) && requested >= 0 ? requested : 0
+  const res = await apiRequest(
+    'GET',
+    `/v1/trash?limit=${limit}&offset=${offset}&compact=true`,
+    undefined,
+    CALL_TIMEOUT_MS,
+  )
+  if (!res.ok) {
+    throw new Error(res.message)
+  }
+  const { items, total, hasMore } = res.data
+  if (!Array.isArray(items) || !Number.isSafeInteger(total) || typeof hasMore !== 'boolean') {
+    throw new Error('Invalid trash response. Upgrade the memory server.')
+  }
+  const rows = items.map((item) => {
+    const entry = item.entry || {}
+    const scopeLabel =
+      item.layer === 'global'
+        ? 'global'
+        : item.layer === 'project'
+          ? `project:${item.projectName || item.projectKey || ''}`
+          : `bot:${item.botName || item.botId || ''}`
+    if (typeof item.trashId !== 'string' || !/^[0-9a-f]{32}$/.test(item.trashId))
+      throw new Error('Invalid trash ID')
+    const target = String(item.scopeKey || scopeLabel)
+    const detail = target.length > 76 ? target.slice(0, 32) + '…' + target.slice(-40) : target
+    return {
+      id: item.trashId,
+      title: String(entry.title || entry.id || 'Untitled').slice(0, 200),
+      subtitle: String(entry.description || entry.body || '').slice(0, 260),
+      badges: [{ text: scopeLabel.slice(0, 40), tone: 'info' }],
+      end: formatShortDate(item.deletedAt),
+      actions: [
+        {
+          id: `restore:${item.trashId}`,
+          label: isZh ? '恢复' : 'Restore',
+          primary: true,
+        },
+        {
+          id: `purge:${item.trashId}`,
+          label: isZh ? '永久删除' : 'Purge',
+          destructive: true,
+          confirm: isZh
+            ? `确定永久删除 ${detail} 中的「${entry.title || entry.id}」？此操作不可撤销。`
+            : `Permanently delete from ${detail} "${entry.title || entry.id}"? This cannot be undone.`,
+        },
+      ],
+    }
+  })
+
+  const actions = []
+  const page = (id, label, start) => ({
+    id,
+    label,
+    open: { view: 'trash', params: { offset: String(start) } },
+  })
+  if (offset > 0)
+    actions.push(page('prev', isZh ? '上一页' : 'Previous', Math.max(0, offset - limit)))
+  if (hasMore) actions.push(page('next', isZh ? '下一页' : 'Next', offset + limit))
+  return {
+    actions,
+    scope: [isZh ? `共 ${total} 条已删除记忆` : `${total} deleted memories`],
+    rows,
+    empty: {
+      title: isZh ? '回收站为空' : 'Trash is empty',
+      description: isZh
+        ? '已删除的记忆可在保留期内恢复。'
+        : 'Deleted memories can be restored during the retention period.',
+    },
+  }
+})
+
+kettu.on('view.action', async (req) => {
+  if (!req || req.view !== 'trash' || typeof req.action !== 'string') return undefined
+  const isZh = typeof req.locale === 'string' && req.locale.toLowerCase().startsWith('zh')
+
+  const match = /^(restore|purge):([a-f0-9]{32})$/.exec(req.action)
+  if (!match) return { error: isZh ? '操作已失效，请刷新回收站' : 'Refresh trash and try again' }
+  const [, operation, trashId] = match
+  const res = await apiRequest('POST', `/v1/trash/${operation}`, { trashId }, CALL_TIMEOUT_MS)
+  if (!res.ok) return { error: res.message }
+  const purge = operation === 'purge'
+  if (res.data.ok !== true || (purge ? res.data.purged !== true : !res.data.entry?.id)) {
+    return { error: isZh ? '操作未完成，请刷新回收站' : 'Action failed. Refresh trash.' }
+  }
+  return {
+    notice: purge
+      ? isZh
+        ? '已永久清除记忆'
+        : 'Memory permanently purged'
+      : isZh
+        ? '已恢复记忆'
+        : 'Memory restored',
+  }
+})

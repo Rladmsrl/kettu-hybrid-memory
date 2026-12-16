@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kettu Hybrid Memory</title>
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <strong><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 16l14 8 14-8M2 22l14 8 14-8M2 10l14 8 14-8-14-8Z"/></svg>Kettu Hybrid Memory</strong>
+  <div><button id="lang">English</button> <button hidden id="lock" data-en="Lock">锁定</button></div>
+</header>
+<main>
+  <section id="login">
+    <small>HYBRID MEMORY</small>
+    <h1 data-en="Open your library">打开记忆库</h1>
+    <p data-en="Check the server address first. Your token grants full access to every scope and stays in this tab's memory.">请先核对服务地址。令牌可访问所有作用域，仅保存在此页内存中。</p>
+    <code id="origin"></code>
+    <form id="unlock" autocomplete="off">
+      <label for="token" data-en="API token">API 令牌</label>
+      <input id="token" required type="password" autocomplete="off">
+      <button class="primary" data-en="Connect">连接服务</button>
+    </form>
+  </section>
+  <p id="error" role="alert"></p>
+  <div hidden id="library">
+    <h1 data-en="Memory library">记忆库</h1>
+    <p id="status"></p>
+    <form id="filters">
+      <select id="scope" aria-label="作用域 / Scope"></select>
+      <select id="view" aria-label="视图 / View"><option value="active" data-en="Active">活跃记忆</option><option value="trash" data-en="Trash">回收站</option></select>
+      <input id="query" type="search" aria-label="搜索 / Search" maxlength="200">
+      <button class="primary" id="go" data-en="Search">搜索</button>
+    </form>
+    <div class="columns">
+      <section>
+        <div class="row"><strong id="count"></strong><div><button id="prev" data-en="Previous">上一页</button> <button id="next" data-en="Next">下一页</button></div></div>
+        <div id="items"></div>
+      </section>
+      <article id="details"></article>
+    </div>
+  </div>
+</main>
+</body>
+</html>

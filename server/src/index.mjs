@@ -1,0 +1,57 @@
+import { loadConfig } from './config.mjs'
+import { MemoryDatabase } from './db.mjs'
+import { createEmbeddingClient } from './embeddings.mjs'
+import { createMemoryHttpServer } from './http.mjs'
+import { HybridMemoryService } from './service.mjs'
+
+const config = loadConfig()
+
+if (!config.apiToken && !config.allowUnauthenticated) {
+  console.error(
+    '[kettu-hybrid-memory] Refusing to start without API_TOKEN. Set API_TOKEN in .env or environment (or ALLOW_UNAUTHENTICATED=true for local-only testing).',
+  )
+  process.exit(1)
+}
+
+const log = (level, msg) => {
+  const fn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log
+  fn(`[${new Date().toISOString()}] [${level}] ${msg}`)
+}
+
+const db = new MemoryDatabase(config.dbPath)
+const embeddings = createEmbeddingClient(config.embedding, { log })
+const service = new HybridMemoryService({ db, embeddings, config })
+const server = createMemoryHttpServer({ service, config, log })
+
+// Retention is opt-in, including upgrades and restored snapshots.
+if (config.autoPurge) service.purgeExpiredTrash()
+const purgeTimer = setInterval(
+  () => {
+    try {
+      if (!config.autoPurge) return
+      const purged = service.purgeExpiredTrash()
+      if (purged > 0) log('info', `Purged ${purged} expired trash entries`)
+    } catch (err) {
+      log('warn', `Trash cleanup failed: ${err?.message || err}`)
+    }
+  },
+  24 * 60 * 60 * 1000,
+)
+purgeTimer.unref()
+
+server.listen(config.port, config.host, () => {
+  const status = service.getStatus()
+  log('info', `Listening on http://${config.host}:${server.address().port} (db: ${config.dbPath})`)
+  log('info', `Status: ${status.summary}`)
+})
+
+const shutdown = (sig) => {
+  log('info', `Received ${sig}, shutting down...`)
+  clearInterval(purgeTimer)
+  server.close(() => {
+    db.close()
+    process.exit(0)
+  })
+}
+process.on('SIGINT', () => shutdown('SIGINT'))
+process.on('SIGTERM', () => shutdown('SIGTERM'))
