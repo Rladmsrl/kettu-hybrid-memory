@@ -8,6 +8,35 @@ Self-hosted Kettu memory backend with CJK-aware FTS5, optional reciprocal rank f
 
 [下载 0.2.2 服务端、插件和校验文件](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.2) · [升级与备份](OPERATIONS.md) · [可选的云端智能](docs/ai-setup.md)
 
+## 让 Agent 帮你部署 / Deploy with an agent
+
+把下面这段话复制给能执行终端命令的 Agent。默认在运行 Kettu 的电脑上部署，无需模型密钥。
+
+```text
+请在本机部署 Kettu Hybrid Memory 服务端，使用基础模式。
+先阅读下面的 README，按「给 Agent 的部署步骤」安装并验证连接。
+https://raw.githubusercontent.com/Rladmsrl/kettu-hybrid-memory/main/README.md
+
+如果已部署，只检查现有服务，不覆盖配置或数据。
+完成后给我管理页地址、令牌文件位置、Kettu 接入步骤和服务启停命令。
+请勿显示令牌、迁移记忆或切换现有记忆后端。
+```
+
+**部署到服务器**时，把第一句中的「本机」换成已授权的服务器名称，并附上要使用的 HTTPS 域名。无需在提示词里填写密码或密钥。
+
+<details>
+<summary>给 Agent 的部署步骤</summary>
+
+1. **检查目标主机。** 如果已部署，报告版本和运行状态，未经确认不[升级](OPERATIONS.md)。首次安装请新建一个长期保留的目录。优先选用端口 `18787`，如已占用则换用空闲端口，保留原有服务。
+2. **根据已有环境选择一种方式。**
+   - **Node.js**　macOS 或 Linux 已有 Node.js 24+ 和 npm 时，从[发布页](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.2)下载 `kettu-hybrid-memory-0.2.2.tar.gz` 和同名 `.sha256` 文件。校验通过后解压，按下方「本机安装」启动。保持前台进程运行，验证时另开终端。
+   - **Docker**　确认 Docker 引擎运行在目标主机上，按下方「直接使用 Docker 镜像」启动。使用独立的容器名和数据卷，检查宿主机端口映射。
+3. **限制访问。** 只在宿主机的 `127.0.0.1` 上提供服务。远程访问使用指定域名的 HTTPS 反向代理，保留 `Authorization` 请求头。令牌保存在目标主机权限为 `0600` 的 `.env` 中，不写入聊天、日志或命令行参数。
+4. **验证连接。** 确认 `GET /healthz` 返回 `200`，不带令牌访问 `GET /v1/status` 返回 `401`。在目标主机用脚本从本次部署的 `.env` 读取 `API_TOKEN`，在内存中构造 Bearer 请求头，重新请求状态接口。确认返回 `200`、`healthy: true` 和预期版本。远程部署还要通过 HTTPS 域名复测。
+5. **引导用户接入 Kettu。** 报告实际服务根地址、安装目录、`.env` 路径、验证结果和启停命令。请用户在 Kettu 市场安装「混合记忆」（`@zhengru/kettu-hybrid-memory`），将根地址填入「服务地址」，自行把 `API_TOKEN` 的值填入「API 令牌」，不加 `Bearer`。保存并检查连接后，由用户选择要接入的记忆层。
+
+</details>
+
 ## 本机安装 / Local installation
 
 在可信的新目录中验证配套 SHA-256 再解压。勿在旧服务目录运行。下例使用 macOS 或 Linux、Node 24+（含 SQLite、FTS5 和 JSON），无需安装 npm 依赖。选择一个空闲端口，默认 8787。示例显式指定 18787，因此插件中的服务地址应填 `http://127.0.0.1:18787`。直接运行 `npm run deploy` 时才使用默认端口 8787。
