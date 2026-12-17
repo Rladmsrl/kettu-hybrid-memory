@@ -21,3 +21,7 @@
 !server/src/models.mjs
 !server/src/judgment.mjs
 !server/web/intelligence.js
+!server/src/optimization.mjs
+!server/src/connections.mjs
+!server/web/controls.js
+!server/web/usage.js

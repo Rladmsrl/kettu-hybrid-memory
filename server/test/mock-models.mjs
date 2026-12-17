@@ -1,5 +1,9 @@
 // Deterministic data for integration tests only. Never contacts a provider.
-export const modelEnv = { AI_BASE_URL: 'https://demo.invalid/v1', AI_API_KEY: 'dummy-key' }
+export const modelEnv = {
+  AI_BASE_URL: 'https://demo.invalid/v1',
+  AI_API_KEY: 'dummy-key',
+  AI_RERANK_URL: 'https://demo.invalid/v1/reranks',
+}
 export const scope = { layer: 'global' }
 export const samples = [
   {
@@ -17,6 +21,12 @@ export function mockModels(url, init) {
   const req = JSON.parse(init.body)
   const json = (obj) => Response.json({ model: req.model, usage: { input_tokens: 20 }, ...obj })
   if (url.endsWith('/embeddings')) return json({ data: [{ index: 0, embedding: [1, 0.5, 0] }] })
+  if (url.endsWith('/reranks'))
+    return json({
+      results: req.documents
+        .map((_, index) => ({ index, relevance_score: (index + 1) / req.documents.length }))
+        .reverse(),
+    })
   if (url.endsWith('/chat/completions')) {
     const state = JSON.parse(req.messages[1].content)
     const facts = Object.entries(state).map(([id, v]) => {

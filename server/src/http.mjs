@@ -7,6 +7,8 @@ const files = new Map(
   [
     ['/', ['index.html', 'text/html']],
     ['/intelligence.js', ['intelligence.js', 'text/javascript']],
+    ['/controls.js', ['controls.js', 'text/javascript']],
+    ['/usage.js', ['usage.js', 'text/javascript']],
     ['/app.js', ['app.js', 'text/javascript']],
     ['/app.css', ['app.css', 'text/css']],
   ].map(([route, [file, type]]) => [

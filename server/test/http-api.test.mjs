@@ -333,7 +333,12 @@ test('plugin diagnoses setup, HTTP 401, timeout, old server and vector fallback 
     ['', null, /Set URL/],
     ['local', { status: 401, body: 'private' }, /Check API/],
     ['local', null, /timed out/],
-    ['local', { status: 200, body: JSON.stringify(base) }, /0\.2\.x/],
+    ['local', { status: 200, body: JSON.stringify(base) }, /0\.2\.x.*0\.2\.2/],
+    [
+      'local',
+      { status: 200, body: JSON.stringify({ ...base, version: '0.2.1', apiVersion: 1 }) },
+      /0\.2\.1.*云端自动整理需 0\.2\.2/,
+    ],
     [
       'local',
       {

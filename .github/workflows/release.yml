@@ -55,6 +55,11 @@ jobs:
           (cd dist && sha256sum -c *.sha256)
           mkdir src
           tar -xzf dist/*.tar.gz -C src
+          awk -v heading="# ${GITHUB_REF_NAME#v}" '
+            /^# / { selected = ($0 == heading); next }
+            selected { print }
+          ' src/CHANGELOG.md > release-notes.md
+          grep -q '[^[:space:]]' release-notes.md
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
           docker buildx build --platform linux/amd64,linux/arm64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
@@ -63,5 +68,6 @@ jobs:
             --metadata-file metadata.json --tag "$image" --push src
           digest="$(jq -er '."containerimage.digest"' metadata.json)"
           docker buildx imagetools inspect "$image@$digest"
+          printf '\n## Docker\n\nLinux amd64 + arm64 · `%s`\n\n固定镜像摘要 · `%s@%s`\n' "$image" "${image%:*}" "$digest" >> release-notes.md
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --notes "Linux amd64 + arm64 · $image@$digest"
+            --title "$GITHUB_REF_NAME" --notes-file release-notes.md

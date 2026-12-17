@@ -285,13 +285,21 @@ export class HybridMemoryService {
         description: row.description,
         updatedAt: Number(row.updated_at),
       }
-      const lineBytes = Buffer.byteLength(
-        `- [${item.id}] ${item.title}: ${item.description}\n`,
-        'utf8',
-      )
-      if (usedBytes + lineBytes > maxBytes) continue
-      entries.push(item)
-      usedBytes += lineBytes
+      const warning = row.conflict ? '[可能冲突 · ' + row.conflict + '] ' : ''
+      const enriched =
+        row.digest && row.description && !row.digest.startsWith(row.description)
+          ? row.description + ' ' + row.digest
+          : row.digest || row.description
+      // Never clip a qualifier or a citation. A long digest can fall back to the original description.
+      const choices = [warning + enriched, warning + row.description, row.description]
+      for (const desc of new Set(choices)) {
+        if (Array.from(desc).length > LIMITS.entryDescription) continue
+        const bytes = Buffer.byteLength(`- [${item.id}] ${item.title}: ${desc}\n`, 'utf8')
+        if (usedBytes + bytes > maxBytes) continue
+        entries.push({ ...item, description: desc })
+        usedBytes += bytes
+        break
+      }
     }
     return {
       kind: 'entries',
@@ -336,6 +344,8 @@ export class HybridMemoryService {
       hasMore: result.hasMore,
       total: result.total,
       mode: result.mode,
+      ...(result.reranked ? { reranked: true } : {}),
+      ...(client?.rerankIssue ? { rerankIssue: client.rerankIssue } : {}),
       ...(privateQuery || client?.fallback
         ? { fallback: privateQuery ? 'private' : client.fallback }
         : {}),

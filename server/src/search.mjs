@@ -21,12 +21,45 @@ export async function hybridSearch({
   embedTimeoutMs = 1500,
 }) {
   const cleaned = typeof query === 'string' ? query.trim() : ''
+  const start = performance.now()
   const vector =
     cleaned && embeddings?.enabled ? await embeddings.embed(cleaned, embedTimeoutMs) : null
-  return db.readAt(db.clock(), () => {
-    const page = rank(db, scopeKey, cleaned, vector, embeddings, offset, limit)
-    return { ...page, rows: db.activePage(scopeKey, page.rows) }
+  const read = (v) =>
+    db.readAt(db.clock(), () => {
+      const page = rank(db, scopeKey, cleaned, v, embeddings, offset, limit)
+      return { ...page, rows: db.activePage(scopeKey, page.rows) }
+    })
+  const before = read(vector)
+  if (
+    !vector ||
+    !embeddings.rerank ||
+    offset ||
+    before.rows.length < 3 ||
+    (limit < 8 && before.hasMore)
+  )
+    return before
+  const budget = Math.min(200, Math.floor(450 - (performance.now() - start)))
+  if (budget < 100) return before
+  // A synchronous skip means there was no network wait or opportunity for edits.
+  const request = embeddings.rerank(cleaned, before.rows, budget)
+  if (!request) return before
+  const ranked = await request
+  // Re-read after the network wait. Do not reintroduce deleted, protected,
+  // superseded, re-authorized, or edited entries through a stale permutation.
+  if (!embeddings.current()) return read(null)
+  const fresh = read(vector)
+  if (
+    !ranked ||
+    fresh.rows.length !== before.rows.length ||
+    fresh.rows.some((r, i) => r.pk !== before.rows[i].pk || r.version !== before.rows[i].version)
+  )
+    return fresh
+  const { slots, order } = ranked
+  const eligible = slots.map((i) => fresh.rows[i])
+  slots.forEach((slot, i) => {
+    fresh.rows[slot] = eligible[order[i]]
   })
+  return { ...fresh, reranked: true }
 }
 
 function rank(db, scopeKey, cleaned, vector, embeddings, offset, limit) {

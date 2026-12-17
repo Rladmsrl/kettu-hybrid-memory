@@ -14,7 +14,7 @@ async function readConnectionConfig() {
     return {
       ok: false,
       code: 'needs_setup',
-      message: 'Please set both serverUrl and apiToken on the Hybrid Memory plugin page.',
+      message: '请在「混合记忆」填写服务地址和 API 令牌 / Set the URL and API token in Hybrid Memory.',
     }
   }
   if (
@@ -22,7 +22,7 @@ async function readConnectionConfig() {
       baseUrl,
     )
   ) {
-    return { ok: false, code: 'needs_setup', message: 'Use HTTPS or a local loopback URL.' }
+    return { ok: false, code: 'needs_setup', message: '远程服务请用 HTTPS，本机可用回环地址 / Use HTTPS or a local loopback URL.' }
   }
   return { ok: true, baseUrl, apiToken }
 }
@@ -151,7 +151,7 @@ async function diagnose() {
   }
   const data = res.data || {}
   if (data.apiVersion !== 1 || !/^0\.2\.\d+$/.test(data.version)) {
-    const summary = '请使用 0.2.x 服务，整理功能需 0.2.1 / Use server 0.2.x, 0.2.1 for organization'
+    const summary = '请用 0.2.x 服务端，新版云端智能需 0.2.2 / Use server 0.2.x, upgrade to 0.2.2 for cloud automation'
     await setStatusSafe(summary)
     return { healthy: false, summary }
   }
@@ -163,8 +163,9 @@ async function diagnose() {
   }
   const total = data.counts.global + data.counts.project + data.counts.bot
   const coverage = data.embeddingEnabled ? ' · ' + data.embeddedCount + '/' + total : ''
+  const upgrade = /^0\.2\.[01]$/.test(data.version) ? ' · 云端自动整理需 0.2.2 / Cloud automation needs 0.2.2' : ''
   const summary = ('v' + data.version + ' · ' + (hints[data.embeddingState] || 'FTS5') +
-    coverage + ' · ' + total + ' active' + (data.healthy ? '' : ' · 服务异常 / Unhealthy')).slice(0, 120)
+    coverage + ' · ' + total + ' active' + (data.healthy ? '' : ' · 服务异常 / Unhealthy') + upgrade).slice(0, 120)
   await setStatusSafe(summary)
   const out = {
     healthy: data.healthy,

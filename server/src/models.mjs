@@ -5,22 +5,25 @@ const models = {
   embedding: ['qwen3.7-text-embedding-flash', '/embeddings'],
   decision: ['decision-model', '/systemone'],
   chat: ['deepseek-v4.1-flash-1214', '/chat/completions'],
+  rerank: ['qwen3.7-text-rerank', '/reranks'],
 }
 
 export const roles = Object.keys(models)
 export const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
-function endpoint(raw, route) {
+export function bailian(u) {
+  return u.hostname.endsWith('.maas.aliyuncs.com') || u.hostname === 'dashscope.aliyuncs.com'
+}
+
+export function endpoint(raw, route) {
   const u = new URL(raw)
   if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) throw Error()
   let path = u.pathname.replace(/\/+$/, '')
   if (path.endsWith(route)) return u.origin + path
   if (Object.values(models).some(([, suffix]) => path.endsWith(suffix))) throw Error()
-  if (
-    !path &&
-    (u.hostname.endsWith('.maas.aliyuncs.com') || u.hostname === 'dashscope.aliyuncs.com')
-  )
-    path = '/compatible-mode'
+  if (bailian(u) && route === '/reranks' && /^(?:\/compatible-mode)?(?:\/v1)?$/.test(path))
+    path = '/compatible-api/v1'
+  if (!path && bailian(u)) path = '/compatible-mode'
   if (!path || path.endsWith('/compatible-mode')) path += '/v1'
   return u.origin + path + route
 }
@@ -31,7 +34,8 @@ export function modelConfig(env = process.env) {
   for (const [role, [defaultModel, route]] of Object.entries(models)) {
     const prefix = 'AI_' + role.toUpperCase()
     const model = env[prefix + '_MODEL']?.trim() || defaultModel
-    const raw = env[prefix + '_URL']?.trim() || shared
+    // Never assume an existing three-model gateway also offers reranking.
+    const raw = env[prefix + '_URL']?.trim() || (role === 'rerank' ? '' : shared)
     let url = '',
       key = '',
       issue = 'unconfigured'
@@ -72,7 +76,14 @@ export function modelConfig(env = process.env) {
     for (const p of Object.values(providers)) if (!p.issue) p.issue = 'invalid_budget'
     return { providers, limit: 0 }
   }
-  return { providers, limit }
+  return {
+    providers,
+    limit,
+    allowedOrigins: (env.AI_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  }
 }
 
 export class ModelError extends Error {
@@ -171,6 +182,7 @@ async function readJson(response) {
   }
 }
 
+const initialHealth = () => ({ failures: 0, until: 0, state: 'untested', inflight: 0 })
 export class ModelPool {
   constructor(config, { fetchImpl = globalThis.fetch, now = Date.now, charge, record }) {
     this.config = config
@@ -178,11 +190,28 @@ export class ModelPool {
     this.now = now
     this.charge = charge
     this.record = record
-    this.health = Object.fromEntries(
-      roles.map((r) => [r, { failures: 0, until: 0, state: 'untested', inflight: 0 }]),
-    )
+    this.health = Object.fromEntries(roles.map((r) => [r, initialHealth()]))
     this.vectorId = 'khm:' + this.signature(['embedding'])
     this.dimensions = null
+  }
+
+  // Keep in-flight requests, rate-limit state and established dimensions for unrelated roles.
+  reconfigure(config) {
+    const affected = [],
+      reconnected = []
+    for (const role of roles) {
+      const old = this.config.providers[role],
+        next = config.providers[role]
+      const changed = old.url !== next.url || old.model !== next.model
+      if (changed) affected.push(role)
+      if (changed || old.key !== next.key || old.issue !== next.issue) {
+        reconnected.push(role)
+        this.health[role] = initialHealth()
+      }
+    }
+    this.config = config
+    this.vectorId = 'khm:' + this.signature(['embedding'])
+    return { affected, reconnected }
   }
 
   signature(selected) {
@@ -196,12 +225,13 @@ export class ModelPool {
   }
 
   status(role) {
-    const { url, model, issue } = this.config.providers[role]
+    const { url, model, issue, limit } = this.config.providers[role]
     const { state, until, lastMs } = this.health[role]
     return {
       role,
       model,
       origin: url ? new URL(url).origin : '',
+      limit: limit ?? this.config.limit,
       ready: !issue,
       state: issue || state,
       lastMs,
@@ -249,6 +279,25 @@ export class ModelPool {
         result = vec
       } else if (role === 'decision') {
         result = answersFor(payload.questions, data)
+      } else if (role === 'rerank') {
+        const rows = data?.results
+        const n = payload.documents.length
+        if (
+          !Array.isArray(rows) ||
+          rows.length !== n ||
+          rows.some(
+            (r) =>
+              !Number.isInteger(r?.index) ||
+              r.index < 0 ||
+              r.index >= n ||
+              !probability(r.relevance_score),
+          ) ||
+          new Set(rows.map((r) => r.index)).size !== n
+        )
+          invalid()
+        result = rows
+          .sort((a, b) => b.relevance_score - a.relevance_score || a.index - b.index)
+          .map((r) => r.index)
       } else {
         try {
           const choice = data.choices[0]

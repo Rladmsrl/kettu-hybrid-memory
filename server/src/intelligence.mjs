@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { Connections } from './connections.mjs'
+import { Optimization } from './optimization.mjs'
 import {
   ModelPool,
   ModelError,
@@ -7,7 +9,6 @@ import {
   probeState,
   probeQuestions,
   digest,
-  modelConfig,
 } from './models.mjs'
 import {
   candidates,
@@ -21,7 +22,7 @@ import {
 } from './judgment.mjs'
 import { encodeVector, buildEmbeddingText } from './embeddings.mjs'
 import { Organizer, MemoryServiceError } from './organize.mjs'
-import { importance, reference } from './rules.mjs'
+import { combinedScore, importance, reference } from './rules.mjs'
 
 const assert = (ok) => {
   if (!ok) throw new MemoryServiceError('invalid_params', 'Invalid AI parameters')
@@ -32,6 +33,12 @@ const check = (ok) => {
 const active = 'deleted_at IS NULL AND archived_at IS NULL'
 const day = (time) => new Date(time).toISOString().slice(0, 10)
 const tokens = (n) => (Number.isSafeInteger(n) && n > 0 && n < 1e8 ? n : 0)
+// Approximate only. No network request, external tokenizer or persisted content.
+function inputUnits(text) {
+  let quarters = 0
+  for (const ch of text) quarters += ch.codePointAt(0) <= 127 ? 1 : 4
+  return Math.ceil(quarters / 4)
+}
 const probePair = { A: '示例项目从周三发布。', B: '示例项目改为周五发布。' }
 
 export class Intelligence {
@@ -45,12 +52,9 @@ export class Intelligence {
     this.hasAuth = !!service.config.apiToken
     this.requests = new Map()
     this.drafts = new Map()
-    const config = structuredClone(service.config.ai || modelConfig({}))
-    for (const provider of Object.values(config.providers)) {
-      if (provider.key && provider.key === service.config.apiToken)
-        provider.issue = 'invalid_config'
-    }
-    this.pool = new ModelPool(config, {
+    this.connections = new Connections(service.config)
+    this.auto = new Optimization(this)
+    this.options = {
       fetchImpl,
       now: this.now,
       charge: (key, role, start) => {
@@ -59,27 +63,24 @@ export class Intelligence {
             `INSERT INTO ai_usage(day,scope_key,role,calls) VALUES (?,?,?,1)
           ON CONFLICT(day,scope_key,role) DO UPDATE SET calls=calls+1 WHERE calls<?`,
           )
-          .run(day(start), key, role, this.pool.config.limit)
+          .run(day(start), key, role, this.pool.status(role).limit)
         if (!result.changes) throw new ModelError('budget')
       },
       record: (key, role, usage, failed, ms, start) => {
         if (this.closed) return
+        const total = tokens(usage?.total_tokens)
+        const out = usage?.output_tokens ?? usage?.completion_tokens
+        const input = tokens(usage?.input_tokens ?? usage?.prompt_tokens ?? total - tokens(out))
+        const output = tokens(out ?? total - input)
         this.sql
           .prepare(
             `UPDATE ai_usage SET input=input+?,output=output+?,failed=failed+?,ms=ms+?
           WHERE day=? AND scope_key=? AND role=?`,
           )
-          .run(
-            tokens(usage?.input_tokens ?? usage?.prompt_tokens ?? usage?.total_tokens),
-            tokens(usage?.output_tokens ?? usage?.completion_tokens),
-            +failed,
-            ms,
-            day(start),
-            key,
-            role,
-          )
+          .run(input, output, +failed, ms, day(start), key, role)
       },
-    })
+    }
+    this.pool = new ModelPool(this.connections.config(), this.options)
     this.restoreDimensions()
   }
 
@@ -95,14 +96,28 @@ export class Intelligence {
     this.pool.dimensions = sample ? sample.bytes / 4 : null
   }
 
+  authorization(selected) {
+    const signature = this.pool.signature(selected)
+    // Prior grants were for suggestions and on-demand drafts, not unattended model calls.
+    return selected.some((r) => r === 'decision' || r === 'chat')
+      ? digest(['automatic-context-v1', signature])
+      : signature
+  }
+
   policy(key) {
     const raw = this.sql.prepare('SELECT * FROM ai_policy WHERE scope_key=?').get(key)
     const selected = raw ? JSON.parse(raw.roles) : []
     const configured = selected.filter((role) => this.pool.status(role).ready)
-    const changed = raw && raw.signature !== this.pool.signature(selected)
+    const changed =
+      !!raw &&
+      (raw.signature !== this.authorization(selected) ||
+        (selected.length > 0 && !selected.includes('embedding')))
     const enabled =
-      this.hasAuth && !this.legacy && !changed
-        ? configured.filter((role) => role !== 'chat' || configured.includes('decision'))
+      this.hasAuth && !this.legacy && !changed && configured.includes('embedding')
+        ? configured.filter(
+            (role) =>
+              role !== 'chat' || !selected.includes('decision') || configured.includes('decision'),
+          )
         : []
     return {
       revision: raw?.revision ?? 0,
@@ -115,7 +130,7 @@ export class Intelligence {
 
   cancel(key) {
     for (const [id, v] of this.drafts) if (v.key === key) this.drafts.delete(id)
-    for (const [controller, scope] of this.requests) if (scope === key) controller.abort()
+    for (const [controller, request] of this.requests) if (request.key === key) controller.abort()
   }
 
   close() {
@@ -131,11 +146,11 @@ export class Intelligence {
     }
     if (this.closed || !this.hasAuth || this.legacy || !allowed()) throw new ModelError('cancelled')
     const ctrl = new AbortController()
-    this.requests.set(ctrl, key)
+    this.requests.set(ctrl, { key, role })
     try {
       const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(timeout)])
       const result = await this.pool.call(key, role, payload, signal, probe, validate)
-      if (this.closed || !allowed()) throw new ModelError('cancelled')
+      if (ctrl.signal.aborted || this.closed || !allowed()) throw new ModelError('cancelled')
       return result
     } finally {
       this.requests.delete(ctrl)
@@ -143,11 +158,7 @@ export class Intelligence {
   }
 
   containsKey(text) {
-    const keys = [
-      this.service.config.apiToken,
-      ...Object.values(this.pool.config.providers).map((p) => p.key),
-    ]
-    return keys.some((secret) => secret && text.includes(secret))
+    return this.pool.config.secrets.some((secret) => text.includes(secret))
   }
 
   canSend(row) {
@@ -164,7 +175,35 @@ export class Intelligence {
       model,
       dimensions: this.pool.dimensions,
       scoped: true,
+      current: () =>
+        this.policy(key).revision === p.revision &&
+        this.policy(key).enabled.includes('rerank') &&
+        this.pool.vectorId === model,
       allowed: (row) => this.allowed(row),
+      rerank: p.enabled.includes('rerank')
+        ? (query, rows, timeout) => {
+            if (rows[0].title.toLowerCase() === query.toLowerCase()) return null
+            const slots = []
+            rows.slice(0, 8).forEach((row, i) => {
+              if (this.allowed(row, 'rerank') && this.canSend(row)) slots.push(i)
+            })
+            if (slots.length < 3) return null
+            const documents = slots.map((i) => Array.from(excerpt(rows[i])).slice(0, 480).join(''))
+            return this.call(
+              key,
+              'rerank',
+              { query, documents, top_n: documents.length, return_documents: false },
+              timeout,
+              p.revision,
+            ).then(
+              (order) => ({ slots, order }),
+              (err) => {
+                client.rerankIssue = err.code || 'offline'
+                return null
+              },
+            )
+          }
+        : null,
       embed: async (text) => {
         if (blockedText(text) || this.containsKey(text)) {
           client.fallback = 'private'
@@ -178,12 +217,14 @@ export class Intelligence {
           return null
         }
         if (
-          !this.sql
-            .prepare(
-              `SELECT 1 FROM recalled WHERE scope_key=? AND embedding_model=?
+          !this.db.readAt(this.now(), () =>
+            this.sql
+              .prepare(
+                `SELECT 1 FROM recalled WHERE scope_key=? AND embedding_model=?
           AND embedding_version=version AND is_protected=0 AND pk IN (SELECT pk FROM ai_allowed) LIMIT 1`,
-            )
-            .get(key, model)
+              )
+              .get(key, model),
+          )
         ) {
           client.fallback = 'unindexed'
           return null
@@ -199,29 +240,40 @@ export class Intelligence {
     return client
   }
 
-  allowed(row) {
-    return !!this.sql
-      .prepare('SELECT 1 FROM ai_allowed WHERE pk=? AND version=?')
+  allowed(row, role = 'embedding') {
+    const grant = this.sql
+      .prepare('SELECT extras FROM ai_allowed WHERE pk=? AND version=?')
       .get(row.pk, row.version)
+    return !!grant && (role === 'embedding' || JSON.parse(grant.extras).includes(role))
+  }
+
+  needsJob(row, kind) {
+    if (kind === 'chat') return !!row.body.trim() && !truncated(row)
+    if (kind === 'embedding')
+      return row.embedding_model !== this.pool.vectorId || row.embedding_version !== row.version
+    return kind === 'decision'
   }
 
   enqueue(row, policy = this.policy(row.scope_key)) {
     if (!policy.enabled.length || !this.canSend(row)) return
     this.sql
-      .prepare('INSERT OR REPLACE INTO ai_allowed(pk,version) VALUES(?,?)')
-      .run(row.pk, row.version)
+      .prepare('INSERT OR REPLACE INTO ai_allowed(pk,version,extras) VALUES(?,?,?)')
+      .run(row.pk, row.version, JSON.stringify(policy.enabled.filter((r) => r !== 'embedding')))
     const insert = this.sql.prepare(`INSERT OR IGNORE INTO ai_jobs(pk,kind,version,revision,run_at)
       VALUES(?,?,?,?,?)`)
     for (const kind of policy.enabled) {
-      if (kind === 'chat') continue
-      if (
-        kind === 'embedding' &&
-        row.embedding_model === this.pool.vectorId &&
-        row.embedding_version === row.version
-      )
-        continue
+      if (!this.needsJob(row, kind)) continue
       insert.run(row.pk, kind, row.version, policy.revision, this.now())
     }
+  }
+
+  checkVerificationBudget(key) {
+    const verifier = this.pool.status('decision')
+    if (verifier.retryMs) throw new ModelError('cooldown')
+    const used = this.sql
+      .prepare("SELECT calls FROM ai_usage WHERE day=? AND scope_key=? AND role='decision'")
+      .get(day(this.now()), key)
+    if (used?.calls >= verifier.limit) throw new ModelError('budget')
   }
 
   // Deliberately no external calls from SQL transactions, write requests or session startup.
@@ -231,7 +283,13 @@ export class Intelligence {
       .prepare(
         `SELECT j.*,m.scope_key FROM ai_jobs j JOIN memories m ON m.pk=j.pk
       JOIN ai_policy a ON a.scope_key=m.scope_key AND a.revision=j.revision
-      WHERE a.paused=0 AND j.run_at<=? ORDER BY j.run_at, j.kind='decision', j.pk LIMIT 1`,
+      WHERE a.paused=0 AND j.run_at<=?
+        AND (j.kind<>'chat' OR NOT EXISTS (
+          SELECT 1 FROM ai_jobs d WHERE d.pk=j.pk AND d.kind='decision' AND d.run_at IS NOT NULL))
+        AND (j.kind<>'chat' OR NOT EXISTS (
+          SELECT 1 FROM ai_verifications v JOIN ai_jobs w ON w.pk=v.pk AND w.kind=v.kind
+          WHERE v.peer=j.pk AND v.pk<>j.pk AND w.run_at IS NOT NULL))
+      ORDER BY j.run_at, j.kind='chat', j.kind='decision', j.pk LIMIT 1`,
       )
       .get(this.now())
     if (!job) return false
@@ -247,7 +305,7 @@ export class Intelligence {
         .prepare(`SELECT * FROM memories WHERE pk=? AND version=? AND scope_key=? AND ${active}`)
         .get(job.pk, job.version, key)
     const row = get()
-    if (!this.canSend(row) || !this.allowed(row)) {
+    if (!this.canSend(row) || !this.allowed(row, job.kind)) {
       del()
       return true
     }
@@ -275,6 +333,9 @@ export class Intelligence {
             )
             .run(encodeVector(vector), this.pool.vectorId, job.pk, job.version)
         }
+      } else if (job.kind === 'chat') {
+        const verify = policy.enabled.includes('decision') && this.allowed(row, 'decision')
+        if ((await this.auto.summarize(row, job, verify)) === false) return false
       } else {
         const org = new Organizer(this.service, key)
         const cancelled = () => {
@@ -291,7 +352,7 @@ export class Intelligence {
           row,
           policy.enabled.includes('embedding') ? this.pool.vectorId : null,
           org.dismissed(),
-          (other) => this.canSend(other),
+          (other) => this.canSend(other) && this.allowed(other, 'decision'),
           cancelled,
         )
         if (!matches || cancelled() || !this.canSend(get()) || !this.allowed(row)) return false
@@ -302,7 +363,7 @@ export class Intelligence {
           return (
             current?.pk === peer.pk &&
             current.version === peer.version &&
-            this.allowed(current) &&
+            this.allowed(current, 'decision') &&
             this.canSend(current) &&
             !ignored.has(Math.min(peer.pk, row.pk) + ':' + Math.max(peer.pk, row.pk))
           )
@@ -314,11 +375,15 @@ export class Intelligence {
           5500,
           job.revision,
         )
-        if (!this.closed && eligible(get()) && this.policy(key).revision === job.revision) {
+        if (cancelled()) return false
+        if (this.canSend(get()) && this.allowed(row, 'decision')) {
           const report = reportFor(row, peers, answers)
-          this.sql
-            .prepare('INSERT OR REPLACE INTO ai_reports(pk,version,report,at) VALUES(?,?,?,?)')
-            .run(job.pk, job.version, JSON.stringify(report), this.now())
+          this.db.transaction(() => {
+            this.sql
+              .prepare('INSERT OR REPLACE INTO ai_reports(pk,version,report,at) VALUES(?,?,?,?)')
+              .run(job.pk, job.version, JSON.stringify(report), this.now())
+            this.auto.decide(row, report)
+          })
         }
       }
       if (!this.closed) del()
@@ -326,7 +391,20 @@ export class Intelligence {
       if (this.closed) return false
       const issue = e instanceof ModelError ? e.code : 'failed'
       const now = this.now()
-      const wait = this.pool.status(job.kind).retryMs
+      const wait = Math.max(
+        this.pool.status(job.kind).retryMs,
+        job.kind === 'chat' && policy.enabled.includes('decision') && this.allowed(row, 'decision')
+          ? this.pool.status('decision').retryMs
+          : 0,
+      )
+      if (job.kind === 'chat' && issue === 'unsupported') {
+        this.sql
+          .prepare(
+            'UPDATE ai_jobs SET run_at=NULL,issue=? WHERE pk=? AND kind=? AND version=? AND revision=?',
+          )
+          .run(issue, ...args)
+        return true
+      }
       const deferred = ['budget', 'cooldown', 'busy'].includes(issue)
       const next =
         issue === 'budget'
@@ -348,7 +426,40 @@ export class Intelligence {
     return true
   }
 
-  status(key) {
+  // Count work the same way as configure(backfill) without granting access,
+  // reading vector blobs, or returning any source strings to the browser.
+  backfillEstimate(key) {
+    const result = {
+      eligible: 0,
+      embedding: 0,
+      chat: 0,
+      embeddingInput: 0,
+      decisionInput: 0,
+      chatInput: 0,
+    }
+    const rows = this.sql.prepare(
+      'SELECT title,description,body,version,embedding_model,embedding_version FROM memories ' +
+        'WHERE scope_key=? AND is_protected=0 AND ' +
+        active,
+    )
+    for (const row of rows.iterate(key)) {
+      if (!this.canSend(row)) continue
+      result.eligible++
+      const units = inputUnits(excerpt(row))
+      result.decisionInput += units
+      if (this.needsJob(row, 'embedding')) {
+        result.embedding++
+        result.embeddingInput += inputUnits(buildEmbeddingText(row))
+      }
+      if (this.needsJob(row, 'chat')) {
+        result.chat++
+        result.chatInput += units
+      }
+    }
+    return result
+  }
+
+  status(key, estimate = false) {
     const p = this.policy(key)
     const counts = this.sql
       .prepare(
@@ -370,7 +481,10 @@ export class Intelligence {
     const usage = this.sql
       .prepare('SELECT role,calls,failed,input,output,ms FROM ai_usage WHERE day=? AND scope_key=?')
       .all(day(this.now()), key)
-    const models = roles.map((r) => this.pool.status(r))
+    const models = roles.map((r) => ({
+      ...this.pool.status(r),
+      ...this.connections.view(r, this.pool.config),
+    }))
     // A count, max PK and version sum can be identical for two different backfill sets.
     const inventory = createHash('sha256')
     for (const row of this.sql
@@ -379,7 +493,13 @@ export class Intelligence {
       )
       .iterate(key))
       inventory.update(JSON.stringify([row.pk, row.version, row.is_protected]))
-    const proof = digest([key, p.revision, this.pool.signature(roles), inventory.digest('hex')])
+    const proof = digest([
+      key,
+      p.revision,
+      this.pool.signature(roles),
+      this.connections.revision,
+      inventory.digest('hex'),
+    ])
     const changes = this.sql
       .prepare(
         `SELECT c.id,c.effective,a.id AS priorId,b.id AS latestId,a.title AS prior,b.title AS latest
@@ -403,6 +523,12 @@ export class Intelligence {
       )
       .get(key).n
     return {
+      ...(estimate ? { backfillEstimate: this.backfillEstimate(key) } : {}),
+      automatic: this.sql
+        .prepare(
+          'SELECT count(*) AS n FROM ai_auto a JOIN memories m ON m.pk=a.pk WHERE m.scope_key=? AND a.disabled=0',
+        )
+        .get(key).n,
       notes,
       scores,
       vectors,
@@ -412,6 +538,8 @@ export class Intelligence {
       counts,
       queue,
       models,
+      connectionRevision: this.connections.revision,
+      configLocked: !!this.connections.locked,
       changes,
       usage,
       limit: this.pool.config.limit,
@@ -422,10 +550,12 @@ export class Intelligence {
   configure(key, payload) {
     const selected = payload.roles
     assert(
-      Array.isArray(selected) && selected.length <= 3 && new Set(selected).size === selected.length,
+      Array.isArray(selected) &&
+        selected.length <= roles.length &&
+        new Set(selected).size === selected.length,
     )
     assert(selected.every((role) => roles.includes(role) && this.pool.status(role).ready))
-    assert(!selected.includes('chat') || selected.includes('decision'))
+    assert(!selected.length || selected.includes('embedding'))
     assert(!selected.length || (this.hasAuth && !this.legacy))
     assert(payload.backfill === undefined || typeof payload.backfill === 'boolean')
     assert(selected.length || !payload.backfill)
@@ -450,18 +580,49 @@ export class Intelligence {
           key,
           revision,
           JSON.stringify(selected),
-          this.pool.signature(selected),
+          this.authorization(selected),
           Number(!!selected.length && previous.policy.paused),
         )
-      this.sql
-        .prepare('DELETE FROM ai_allowed WHERE pk IN (SELECT pk FROM memories WHERE scope_key=?)')
-        .run(key)
-      this.sql
-        .prepare('DELETE FROM ai_jobs WHERE pk IN (SELECT pk FROM memories WHERE scope_key=?)')
-        .run(key)
-      this.sql
-        .prepare('DELETE FROM ai_reports WHERE pk IN (SELECT pk FROM memories WHERE scope_key=?)')
-        .run(key)
+      const reset = !selected.length || previous.policy.changed || payload.backfill
+      const whereScope = 'pk IN (SELECT pk FROM memories WHERE scope_key=?)'
+      // Keep explicit undo markers across backfill. Drop derived effects when their role is removed.
+      if (previous.policy.changed || !selected.length)
+        this.sql.prepare('DELETE FROM ai_auto WHERE disabled=0 AND ' + whereScope).run(key)
+      else {
+        if (!selected.includes('decision'))
+          this.sql
+            .prepare(
+              "DELETE FROM ai_auto WHERE disabled=0 AND (kind<>'summary' OR json_extract(detail,'$.verified')=1) AND " +
+                whereScope,
+            )
+            .run(key)
+        if (!selected.includes('chat'))
+          this.sql
+            .prepare("DELETE FROM ai_auto WHERE disabled=0 AND kind='summary' AND " + whereScope)
+            .run(key)
+      }
+      if (reset) {
+        this.sql.prepare('DELETE FROM ai_allowed WHERE ' + whereScope).run(key)
+        this.sql.prepare('DELETE FROM ai_jobs WHERE ' + whereScope).run(key)
+      } else {
+        // Keep existing vector grants, never extend them to a newly selected provider.
+        const list = JSON.stringify(selected)
+        this.sql
+          .prepare(
+            `UPDATE ai_allowed SET extras=(SELECT json_group_array(value)
+          FROM json_each(ai_allowed.extras) WHERE value IN (SELECT value FROM json_each(?)))
+          WHERE ${whereScope}`,
+          )
+          .run(list, key)
+        this.sql
+          .prepare(
+            `DELETE FROM ai_jobs WHERE kind NOT IN (SELECT value FROM json_each(?)) AND ${whereScope}`,
+          )
+          .run(list, key)
+        this.sql.prepare('UPDATE ai_jobs SET revision=? WHERE ' + whereScope).run(revision, key)
+      }
+      if (reset || !selected.includes('decision'))
+        this.sql.prepare('DELETE FROM ai_reports WHERE ' + whereScope).run(key)
       if (selected.length && payload.backfill === true) {
         const cfg = this.policy(key)
         for (const row of this.sql
@@ -504,7 +665,7 @@ export class Intelligence {
       .map((row) => {
         const { importance: rating, time, pairs } = JSON.parse(row.report)
         const score = importance(row, this.now())
-        const suggested = Math.round(score.score * 0.7 + rating.score * 7.5)
+        const suggested = combinedScore(score.score, rating.score)
         const adopted = this.sql
           .prepare('SELECT value FROM ai_scores WHERE pk=? AND version=?')
           .get(row.pk, row.version)
@@ -520,6 +681,7 @@ export class Intelligence {
           return [
             {
               ...pair,
+              canDraft: this.allowed(row, 'chat') && this.allowed(other, 'chat'),
               scheduled: occupied.has(other.pk) || occupied.has(row.pk),
               title: other.title,
               excerpt: excerpt(other),
@@ -539,30 +701,60 @@ export class Intelligence {
           rule: score.score,
           suggested,
           adopted: adopted?.value ?? null,
+          automatic:
+            this.sql
+              .prepare(
+                "SELECT combined_score(?,json_extract(detail,'$.rating')) AS value FROM ai_auto WHERE pk=? AND kind='score' AND disabled=0",
+              )
+              .get(score.score, row.pk)?.value ?? null,
           at: row.at,
         }
       })
     return { items, total }
   }
 
-  pair(key, payload) {
+  sources(key, payload) {
+    const policy = this.policy(key)
+    check(policy.enabled.includes('chat') && payload.revision === policy.revision)
+    const query = payload.query ?? ''
+    assert(typeof query === 'string' && query.length <= 200)
+    const items = []
+    for (const row of this.sql
+      .prepare(
+        `SELECT m.* FROM memories m JOIN ai_allowed a
+      ON m.pk=a.pk AND m.version=a.version WHERE m.scope_key=? AND ${active} AND m.is_protected=0
+      AND EXISTS (SELECT 1 FROM json_each(a.extras) WHERE value='chat') ORDER BY m.updated_at DESC,m.pk DESC`,
+      )
+      .iterate(key)) {
+      if (
+        !this.canSend(row) ||
+        truncated(row) ||
+        !buildEmbeddingText(row).toLowerCase().includes(query.trim().toLowerCase())
+      )
+        continue
+      if (policy.enabled.includes('decision') && !this.allowed(row, 'decision')) continue
+      items.push({ ref: reference(row), title: row.title, excerpt: excerpt(row) })
+      if (items.length === 50) break
+    }
+    return { items }
+  }
+
+  pair(key, payload, role = 'decision') {
     const org = new Organizer(this.service, key)
     const first = org.row(payload.ref),
       second = org.row(payload.peer)
     check(first.pk !== second.pk && this.canSend(first) && this.canSend(second))
-    check(this.allowed(first) && this.allowed(second))
+    check(this.allowed(first, role) && this.allowed(second, role))
     check(!org.dismissed().has(Math.min(first.pk, second.pk) + ':' + Math.max(first.pk, second.pk)))
     return [first, second]
   }
 
   async draft(key, payload) {
     const p = this.policy(key)
-    check(
-      p.enabled.includes('decision') &&
-        p.enabled.includes('chat') &&
-        payload.revision === p.revision,
-    )
-    const [a, b] = this.pair(key, payload)
+    check(p.enabled.includes('chat') && payload.revision === p.revision)
+    const [a, b] = this.pair(key, payload, 'chat')
+    const verifyWithDecision = p.enabled.includes('decision')
+    if (verifyWithDecision) this.pair(key, payload)
     if (truncated(a) || truncated(b)) throw new ModelError('truncated')
     const state = { A: excerpt(a), B: excerpt(b) }
     const { draft, verify } = await this.call(
@@ -577,6 +769,11 @@ export class Intelligence {
         verify: verifyDraft(state, draft, (v) => blockedText(v) || this.containsKey(v)),
       }),
     )
+    this.pair(key, payload, 'chat')
+    if (!verifyWithDecision) {
+      // An unreviewed draft is display-only. Never issue a save ticket here.
+      return { facts: verify.state.facts, unresolved: draft.unresolved, ok: false, manual: true }
+    }
     this.pair(key, payload)
     const answers = await this.call(key, 'decision', verify, 4500, p.revision)
     this.pair(key, payload)
@@ -635,17 +832,70 @@ export class Intelligence {
 
   async handle(action, key, scope, p) {
     const policy = this.policy(key)
-    if (action === 'status') return this.status(key)
+    if (action === 'status') return this.status(key, p.estimate === true)
+    if (action === 'optimizations') {
+      const { offset = 0, limit = 20 } = p
+      assert(
+        Number.isSafeInteger(offset) &&
+          offset >= 0 &&
+          Number.isInteger(limit) &&
+          limit > 0 &&
+          limit <= 50,
+      )
+      return this.auto.list(key, { offset, limit })
+    }
+    if (action === 'connection') {
+      const config = this.connections.update(p)
+      const oldLimit = this.pool.status(p.role).limit
+      const { affected, reconnected } = this.pool.reconfigure(config)
+      for (const [controller, request] of this.requests)
+        if (reconnected.includes(request.role)) controller.abort()
+      if (affected.includes('embedding')) this.restoreDimensions()
+      // A switch back to the original endpoint must not silently reactivate previous grants.
+      if (affected.length) {
+        const changed = this.sql
+          .prepare(
+            `UPDATE ai_policy SET signature='changed',revision=revision+1
+        WHERE EXISTS(SELECT 1 FROM json_each(roles) WHERE value IN (SELECT value FROM json_each(?)))
+        RETURNING scope_key`,
+          )
+          .all(JSON.stringify(affected))
+        for (const row of changed) this.cancel(row.scope_key)
+      }
+      // Budget deferrals normally sleep until UTC midnight. A Decision limit
+      // can also be blocking a Chat verification. The worker rechecks grants,
+      // pause and both quotas before making any call.
+      if (this.pool.status(p.role).limit > oldLimit) {
+        this.sql
+          .prepare(
+            `UPDATE ai_jobs SET run_at=?,issue=NULL
+          WHERE issue='budget' AND run_at IS NOT NULL
+          AND (kind=? OR (?='decision' AND kind='chat'))`,
+          )
+          .run(this.now(), p.role, p.role)
+      }
+      return { ok: true }
+    }
+    if (action === 'sources') return this.sources(key, p)
     if (action === 'configure') return this.configure(key, p)
     if (action === 'review') return this.review(key, p)
     if (action === 'probe') {
+      if (p.connectionRevision !== undefined)
+        check(p.connectionRevision === this.connections.revision)
       assert(roles.includes(p.role))
       const body =
         p.role === 'embedding'
           ? { input: probeState.text }
-          : p.role === 'decision'
-            ? { state: probeState, questions: probeQuestions }
-            : chatRequest(probePair)
+          : p.role === 'rerank'
+            ? {
+                query: '发布日',
+                documents: [probePair.A, probePair.B],
+                top_n: 2,
+                return_documents: false,
+              }
+            : p.role === 'decision'
+              ? { state: probeState, questions: probeQuestions }
+              : chatRequest(probePair)
       const value = await this.call(
         key,
         p.role,
@@ -673,6 +923,7 @@ export class Intelligence {
       [
         'apply',
         'undoNote',
+        'undoAuto',
         'score',
         'schedule',
         'undoChange',
@@ -685,7 +936,17 @@ export class Intelligence {
       const org = new Organizer(this.service, key)
       check(p.revision === policy.revision && this.policy(key).revision === p.revision)
       if (action === 'apply') return this.applyDraft(key, scope, p)
-      if (action === 'undoNote') {
+      if (action === 'undoAuto') {
+        assert(Number.isSafeInteger(p.id))
+        check(
+          this.sql
+            .prepare(
+              `UPDATE ai_auto SET disabled=1,detail='{}' WHERE id=? AND disabled=0
+          AND pk IN (SELECT pk FROM memories WHERE scope_key=?)`,
+            )
+            .run(p.id, key).changes === 1,
+        )
+      } else if (action === 'undoNote') {
         const row = org.row(p.ref)
         check(!!this.sql.prepare('SELECT 1 FROM ai_notes WHERE pk=?').get(row.pk))
         this.db.softDelete(key, row.id, this.now(), this.service.config.maxRevisionsPerEntry || 30)
@@ -705,11 +966,14 @@ export class Intelligence {
             .prepare('SELECT report FROM ai_reports WHERE pk=? AND version=?')
             .get(row.pk, row.version)
           check(report && policy.enabled.includes('decision'))
-          const value = Math.round(
-            importance(row, this.now()).score * 0.7 +
-              JSON.parse(report.report).importance.score * 7.5,
+          const value = combinedScore(
+            importance(row, this.now()).score,
+            JSON.parse(report.report).importance.score,
           )
           check(value === p.value)
+          this.sql
+            .prepare("UPDATE ai_auto SET disabled=1,detail='{}' WHERE pk=? AND kind='score'")
+            .run(row.pk)
           check(
             this.sql
               .prepare('INSERT OR IGNORE INTO ai_scores(pk,version,value) VALUES(?,?,?)')

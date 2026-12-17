@@ -1,9 +1,9 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "kettu-hybrid-memory",
-  "displayName": "Kettu Hybrid Memory",
-  "version": "0.2.1",
-  "description": "在自己的服务器上检索和整理 Kettu 记忆，支持重复合并、重要性评分、冲突核对与到期归档. 适用于全局、项目和机器人记忆。插件需连接自建服务，默认使用基础模式，无需模型密钥。可用中文全文检索、查看修订历史、保护重要记忆、从归档或回收站恢复记录。自动合并完全重复的记忆、到期归档和自动清理均默认关闭，可在管理页单独开启。清理只把过期归档移入回收站。\n\n首次部署\n1. 下载 0.2.1 服务端及校验文件，校验后解压到新目录。\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.1\n2. 安装 Node.js 24 或更高版本，在含 package.json 的目录运行 npm run deploy，保持终端运行。也可使用 Docker 镜像 ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.1。\n3. 打开记忆管理页，将根地址填入「服务地址」。本机默认 http://127.0.0.1:8787，远程使用 HTTPS。\n4. 将服务端 .env 中 API_TOKEN 等号右侧的值填入「API 令牌」。保存并确认连接正常，再到 Kettu 的记忆设置选择后端。\n\n部署和升级指南\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/README.md\n\n升级前请备份并优先升级服务端。原有记忆不会自动迁移。一个令牌可访问所有范围。\n\n可选的云端智能\n在服务端配置模型后，进入「智能设置」按范围授权。启用的模型可能收到查询词、记忆文本或片段，用于语义检索、关系与评分建议、生成带原文引证的摘要。处理历史记忆需另行勾选。模型不可用时仍可使用关键词搜索。\n\n后续计划\n改进中英文检索和冲突识别，增加召回反馈与草稿编辑。根据当前对话主动召回记忆还需 Kettu 提供相应接口。",
+  "displayName": "混合记忆 · Hybrid Memory",
+  "version": "0.2.2",
+  "description": "自建 Kettu 记忆库，支持中文全文搜索和误删恢复，可按需开启 AI 自动整理. 把全局、项目和机器人的记忆存到自己的服务器。需要单独部署记忆服务，可在本机或远程运行。\n\n基础模式（默认）\n无需模型密钥。用关键词搜索记忆，查看修订历史，从归档或回收站找回记录。自动合并完全重复的记忆、到期归档和清理默认关闭，可分别开启。清理只把到期归档移入回收站。\n\n云端智能（可选）\n在管理页「智能设置」配置向量模型（Embedding），选择记忆范围并授权后即可使用语义搜索。结果重排、自动整理与评分、自动摘要可分别开启。服务会按已开启的功能处理记忆，在会话中按重要性排序、折叠重复内容、提示冲突或提供带引文的摘要。原文保留，可在「优化记录与用量」逐项撤销。语义搜索不可用时仍可用关键词搜索。\n\n每项功能可单独设置地址、密钥、模型和每日上限。连接全站共用。全局、各项目和各机器人分别授权。新启用的功能默认只处理授权后新增或修改的记忆，处理历史记忆须另行勾选。模型服务商可能收到搜索词、记忆全文或片段、更新时间、摘要和引文，并按用量收费。启用前可查看发送内容和用量预估。\n\n安装与升级\n1. 从发布页下载 0.2.2 服务端和校验文件。校验后解压到新目录，用 Node.js 24 或更高版本运行 npm run deploy。也可按部署指南使用 Docker。\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.2\n2. 在插件设置填写管理页根地址。本机默认 http://127.0.0.1:8787，改过端口请填实际地址。远程请用 HTTPS。\n3. 从服务端 .env 复制 API_TOKEN 的值，不加 Bearer。保存并确认连接正常后，在 Kettu 的记忆设置选择「混合记忆」。令牌可访问全部范围，请妥善保管。\n\n升级前请备份，先升级服务端到 0.2.2。切换后端不会自动迁移原有记忆。\n部署与升级指南\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.2/README.md\n云端智能与用量说明\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.2/docs/ai-setup.md\n\n后续计划\n改进中英文检索和冲突识别，增加召回反馈与草稿编辑。根据当前对话主动召回记忆仍需 Kettu 提供相应接口。",
   "license": "MIT",
   "keywords": [
     "memory",
@@ -21,23 +21,23 @@
       "kettu": ">=0.1.77",
       "category": "productivity",
       "title": {
-        "en": "Hybrid Memory (FTS5 + Vector)",
-        "zh": "混合记忆（SQLite FTS5 + 向量）"
+        "en": "混合记忆 · Hybrid Memory",
+        "zh": "混合记忆"
       },
       "description": {
-        "en": "Search and organize self-hosted Kettu memories with reversible merges, importance scores, conflict review and expiry rules.",
-        "zh": "在自己的服务器上检索和整理 Kettu 记忆，支持重复合并、重要性评分、冲突核对与到期归档。"
+        "en": "Search and restore self-hosted Kettu memories with optional AI organization.",
+        "zh": "自建 Kettu 记忆库，支持中文全文搜索和误删恢复，可按需开启 AI 自动整理。"
       },
       "locales": {
         "zh": {
-          "title": "混合记忆（SQLite FTS5 + 向量）",
-          "description": "在自己的服务器上检索和整理 Kettu 记忆，支持重复合并、重要性评分、冲突核对与到期归档。",
-          "about": "适用于全局、项目和机器人记忆。插件需连接自建服务，默认使用基础模式，无需模型密钥。可用中文全文检索、查看修订历史、保护重要记忆、从归档或回收站恢复记录。自动合并完全重复的记忆、到期归档和自动清理均默认关闭，可在管理页单独开启。清理只把过期归档移入回收站。\n\n首次部署\n1. 下载 0.2.1 服务端及校验文件，校验后解压到新目录。\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.1\n2. 安装 Node.js 24 或更高版本，在含 package.json 的目录运行 npm run deploy，保持终端运行。也可使用 Docker 镜像 ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.1。\n3. 打开记忆管理页，将根地址填入「服务地址」。本机默认 http://127.0.0.1:8787，远程使用 HTTPS。\n4. 将服务端 .env 中 API_TOKEN 等号右侧的值填入「API 令牌」。保存并确认连接正常，再到 Kettu 的记忆设置选择后端。\n\n部署和升级指南\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/README.md\n\n升级前请备份并优先升级服务端。原有记忆不会自动迁移。一个令牌可访问所有范围。\n\n可选的云端智能\n在服务端配置模型后，进入「智能设置」按范围授权。启用的模型可能收到查询词、记忆文本或片段，用于语义检索、关系与评分建议、生成带原文引证的摘要。处理历史记忆需另行勾选。模型不可用时仍可使用关键词搜索。\n\n后续计划\n改进中英文检索和冲突识别，增加召回反馈与草稿编辑。根据当前对话主动召回记忆还需 Kettu 提供相应接口。"
+          "title": "混合记忆",
+          "description": "自建 Kettu 记忆库，支持中文全文搜索和误删恢复，可按需开启 AI 自动整理。",
+          "about": "把全局、项目和机器人的记忆存到自己的服务器。需要单独部署记忆服务，可在本机或远程运行。\n\n基础模式（默认）\n无需模型密钥。用关键词搜索记忆，查看修订历史，从归档或回收站找回记录。自动合并完全重复的记忆、到期归档和清理默认关闭，可分别开启。清理只把到期归档移入回收站。\n\n云端智能（可选）\n在管理页「智能设置」配置向量模型（Embedding），选择记忆范围并授权后即可使用语义搜索。结果重排、自动整理与评分、自动摘要可分别开启。服务会按已开启的功能处理记忆，在会话中按重要性排序、折叠重复内容、提示冲突或提供带引文的摘要。原文保留，可在「优化记录与用量」逐项撤销。语义搜索不可用时仍可用关键词搜索。\n\n每项功能可单独设置地址、密钥、模型和每日上限。连接全站共用。全局、各项目和各机器人分别授权。新启用的功能默认只处理授权后新增或修改的记忆，处理历史记忆须另行勾选。模型服务商可能收到搜索词、记忆全文或片段、更新时间、摘要和引文，并按用量收费。启用前可查看发送内容和用量预估。\n\n安装与升级\n1. 从发布页下载 0.2.2 服务端和校验文件。校验后解压到新目录，用 Node.js 24 或更高版本运行 npm run deploy。也可按部署指南使用 Docker。\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.2\n2. 在插件设置填写管理页根地址。本机默认 http://127.0.0.1:8787，改过端口请填实际地址。远程请用 HTTPS。\n3. 从服务端 .env 复制 API_TOKEN 的值，不加 Bearer。保存并确认连接正常后，在 Kettu 的记忆设置选择「混合记忆」。令牌可访问全部范围，请妥善保管。\n\n升级前请备份，先升级服务端到 0.2.2。切换后端不会自动迁移原有记忆。\n部署与升级指南\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.2/README.md\n云端智能与用量说明\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.2/docs/ai-setup.md\n\n后续计划\n改进中英文检索和冲突识别，增加召回反馈与草稿编辑。根据当前对话主动召回记忆仍需 Kettu 提供相应接口。"
         },
         "en": {
-          "title": "Hybrid Memory (FTS5 + Vector)",
-          "description": "Search and organize self-hosted Kettu memories with reversible merges, importance scores, conflict review and expiry rules.",
-          "about": "Use your own server for global, project and bot memories. Basic mode uses full-text search without model keys. Automatic exact merging, expiry archiving and cleanup are off by default. Cleanup sends expired archives to recoverable trash.\n\nVerify the 0.2.1 server archive and checksum at https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.1 and extract it into a fresh directory. Run npm run deploy on Node 24+ or use ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.1. Enter the management page base URL (default http://127.0.0.1:8787, HTTPS remotely) and the API_TOKEN value from the server .env without Bearer. Check connectivity before choosing memory layers. Back up before upgrading. Existing data is not migrated automatically. One token grants access to all scopes.\n\nOptional cloud features send queries or approved memory text to model providers for semantic search, relationship and score suggestions or cited drafts. Enable per scope and opt in separately to backfill. See https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/README.md\n\nPlanned improvements include recall feedback, draft editing and conversational recall when supported by Kettu."
+          "title": "混合记忆 · Hybrid Memory",
+          "description": "Search and restore self-hosted Kettu memories with optional AI organization.",
+          "about": "Store global, project and bot memories on your own server. Run the service locally or on a remote host.\n\nBasic mode (default)\nSearch by keyword, inspect revisions and recover archived or deleted memories without model keys. Exact duplicate merging, expiry archiving and cleanup are separate opt-ins. Cleanup moves expired archives to recoverable trash.\n\nCloud intelligence (optional)\nConfigure Embedding and authorize a scope for semantic search. Enable reranking, automatic scoring and organization, or cited summaries independently. Session context can fold duplicates and flag conflicts. Undo individual changes without losing originals. Keyword search remains available if semantic search fails.\n\nSet each endpoint, key, model and daily limit separately. Connections are shared across the server. Authorize global memory, each project and each bot independently. Newly enabled features process new or edited memories by default. Historical backfill requires separate consent. Providers may receive queries, full memories or excerpts, timestamps, drafts and quotes. Check the data sent and estimated usage before enabling. Charges may apply.\n\nSetup and upgrades\n1. Verify and extract the 0.2.2 server archive in a fresh directory. Run npm run deploy on Node.js 24+ or follow the Docker guide.\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.2\n2. Enter the management page base URL. Use http://127.0.0.1:8787 locally by default and HTTPS remotely.\n3. Paste the API_TOKEN value from the server .env without Bearer. This token grants access to every scope. Save, check connectivity and select Hybrid Memory in Kettu's memory settings.\n\nBack up first and upgrade the server to 0.2.2 before the plugin. Switching backends does not migrate existing memories.\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.2/README.md\nhttps://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.2/docs/ai-setup.md\n\nRoadmap\nImprove Chinese and English search and conflict detection, add recall feedback and draft editing. Proactive recall based on the current conversation depends on Kettu support."
         }
       },
       "script": "./script.js",
@@ -50,26 +50,26 @@
           "key": "serverUrl",
           "type": "url",
           "title": "服务地址",
-          "description": "请先部署 0.2.1 记忆服务。填写管理页根地址，本机默认 http://127.0.0.1:8787，远程使用 HTTPS。不要附加 /v1 或 /healthz。部署指南 https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/README.md",
+          "description": "先部署 0.2.2 记忆服务，再填写管理页根地址。本机默认 http://127.0.0.1:8787，示例端口为 18787，请以实际端口为准。远程用 HTTPS。请勿添加 /v1 或 /healthz。\n部署指南 https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.2/README.md",
           "required": true
         },
         {
           "key": "apiToken",
           "type": "secret",
           "title": "API 令牌",
-          "description": "只填记忆服务端 .env 中 API_TOKEN 等号右侧的值，不加 Bearer 前缀。基础模式无需模型密钥。保存并确认连接正常后，到 Kettu 的记忆设置选择后端。",
+          "description": "只填服务端 .env 中 API_TOKEN 等号右侧的值，不加 Bearer。模型密钥只在管理页配置。保存并确认连接正常后，到 Kettu 的记忆设置选择「混合记忆」。",
           "required": true
         }
       ],
       "memoryBackend": {
         "id": "hybrid-memory",
         "title": {
-          "en": "Hybrid Memory (FTS5 + Vector)",
-          "zh": "混合记忆（SQLite FTS5 + 向量）"
+          "en": "Hybrid Memory",
+          "zh": "混合记忆"
         },
         "description": {
-          "zh": "默认使用中文全文检索和规则整理，可按范围启用云端语义检索和智能建议。",
-          "en": "Full-text search and rule-based organization by default, with optional per-scope cloud search and suggestions."
+          "zh": "记忆保存在自建服务。默认使用关键词搜索，可在管理页按范围开启语义搜索和自动整理。",
+          "en": "Store memories on your own server. Keyword search is the default. Enable semantic search and automatic organization per scope in the dashboard."
         },
         "layers": [
           "global",
@@ -94,8 +94,8 @@
             "zh": "记忆回收站"
           },
           "description": {
-            "zh": "可恢复已删除的记忆，也可手动永久清除。普通回收站默认不自动清空。",
-            "en": "Restore deleted memories or purge them permanently. Automatic trash expiry is off by default."
+            "zh": "找回误删的记忆，或手动永久清除。回收站默认不会自动清空。",
+            "en": "Restore deleted memories or permanently remove them. Automatic purging is off by default."
           }
         }
       ]

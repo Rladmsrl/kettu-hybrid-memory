@@ -1,5 +1,16 @@
+import { controls, watchQueue } from './controls.js'
+
 export function explain(tr, code) {
   const labels = {
+    locked: ['连接文件已锁定', 'Connection file locked'],
+    origin_denied: [
+      '请先在服务端 AI_ALLOWED_ORIGINS 允许这个 HTTPS 站点。',
+      'Allow this HTTPS origin in AI_ALLOWED_ORIGINS on the server.',
+    ],
+    storage: [
+      '保存失败，请检查数据目录权限。',
+      'Cannot save. Check the data directory permissions.',
+    ],
     unconfigured: ['未配置', 'Not configured'],
     invalid_budget: ['请设置正整数 AI_DAILY_LIMIT', 'Set a positive AI_DAILY_LIMIT'],
     invalid_config: [
@@ -28,319 +39,128 @@ export function explain(tr, code) {
   return tr(...(labels[code] || ['暂时不可用', 'Unavailable']))
 }
 
-export async function dashboard({
-  root,
-  key,
-  tr,
-  add,
-  group,
-  button,
-  input,
-  run,
-  refresh,
-  ask,
-  date,
-  call,
-  ignore,
-}) {
+export async function dashboard(ctx) {
+  const { tr, add, group, button, input, run, refresh, ask, date, call, ignore } = ctx
   const data = await call('status')
-  const { policy, models, counts, queue, changes, notes, scores, legacy } = data
-  const { revision, selected, enabled, paused } = policy
-  const active = enabled.length > 0
-  const panel = group(root, 'ai-dashboard')
-  const intro = add(panel, 'article', '')
-  const head = group(intro, 'row')
-  const heading = group(head, 'ai-title')
-  add(heading, 'small', key === 'global' ? tr('全局', 'Global') : key)
-  add(
-    heading,
-    'h2',
-    legacy
-      ? tr('旧版向量服务已启用', 'Legacy embeddings enabled')
-      : active
-        ? tr('云端智能模式', 'Cloud intelligence')
-        : tr('基础模式', 'Basic mode'),
-  )
+  const { policy, changes, notes, scores } = data
+  const { revision, enabled } = policy
   const action = (name, params, message) => async () => {
     await call(name, { revision, ...params })
     await refresh(message || tr('已更新。', 'Updated.'))
   }
-  const save = (roles) => {
-    const fill = roles.length > 0 && backfill.checked
-    const names = roles
-      .map((r) => models.find((m) => m.role === r))
-      .map((m) => m.model + ' @ ' + m.origin)
-      .join('、')
-    const details = roles.length
-      ? [
-          names,
-          fill
-            ? tr('本范围共 ', 'Scope total ') +
-              counts.total +
-              tr(' 条，其中受保护 ', ' · protected ') +
-              counts.protected +
-              tr(
-                ' 条。将处理符合条件的历史记忆及后续新增和修改的内容。',
-                ' · Includes eligible existing and new or updated memories.',
-              )
-            : tr('只处理之后新增和修改的记忆。', 'Only new or updated memories.'),
-          roles.includes('embedding')
-            ? tr(
-                '检索词和记忆文本将发给向量服务。',
-                'Queries and text go to the embedding provider.',
-              )
-            : '',
-          roles.includes('decision')
-            ? tr(
-                '判断关系会发送同范围片段和更新时间。',
-                'Decisions use excerpts and timestamps from this scope.',
-              )
-            : '',
-          roles.includes('chat')
-            ? tr(
-                '仅点击生成时发送两条片段，草稿另交决策模型复核。',
-                'On demand, send two excerpts and verify the draft with the decision provider.',
-              )
-            : '',
-          selected.length
-            ? tr(
-                '将重置本范围的任务和未采纳建议。',
-                'Resets tasks and pending suggestions in this scope.',
-              )
-            : '',
-        ]
-          .filter(Boolean)
-          .join('\n')
-      : tr(
-          '停止本范围的新请求，清空任务和未采纳建议。已发送的数据无法撤回。已确认的变更与本地向量保留，可单独撤销或清理。',
-          'Stop requests and clear tasks and suggestions. Previously sent data cannot be recalled. Accepted edits and vectors are kept until undone or cleared.',
-        )
-    ask(
-      roles.length
-        ? tr('确认允许外发', 'Allow sending data')
-        : tr('切回基础模式', 'Switch to basic mode'),
-      details,
-      action('configure', { roles, proof: data.proof, backfill: fill }),
-    )
-  }
-  const tools = group(head)
-  const probeButtons = []
-  const providerRows = new Map()
-  const testInfo = add(intro, 'time', '')
-  testInfo.setAttribute('role', 'status')
-  const testModels = (targets) =>
-    run(async () => {
-      for (const b of probeButtons) b.disabled = true
-      testInfo.textContent = tr('正在测试…', 'Testing…')
-      try {
-        const results = await Promise.all(
-          targets.map(async (m) => {
-            const r = await call('probe', { role: m.role })
-            return (
-              m.model +
-              ' · ' +
-              explain(tr, r.ok ? 'ready' : r.issue) +
-              (r.dimensions ? ' · ' + r.dimensions + tr(' 维', ' dimensions') : '')
-            )
-          }),
-        )
-        const latest = await call('status')
-        if (latest.policy.revision !== revision || latest.proof !== data.proof) {
-          await refresh(
-            tr(
-              '范围或配置发生变化，请重新核对授权。',
-              'Scope or configuration changed. Review permissions again.',
-            ),
-          )
-          return
-        }
-        // Replacing the dashboard would silently restore default grants or drop a visible draft.
-        updateMetrics(latest)
-        testInfo.textContent = results.join(' / ')
-      } finally {
-        for (const b of probeButtons) b.disabled = false
-        if (testInfo.textContent === tr('正在测试…', 'Testing…')) testInfo.textContent = ''
-      }
-    })
-  if (!legacy && models.filter((m) => m.ready).length > 1) {
-    const probes = button(tools, tr('测试全部连接', 'Test all'), () =>
-      testModels(models.filter((m) => m.ready)),
-    )
-    probeButtons.push(probes)
-    probes.title = tr(
-      '仅使用示例，计入今日用量',
-      'Uses sample data and counts against today’s limit',
-    )
-  }
-  if (active) {
-    button(
-      tools,
-      paused ? tr('继续后台任务', 'Resume queue') : tr('暂停后台任务', 'Pause queue'),
-      () => run(action('pause', { paused: !paused })),
-    )
-    if (queue.retrying || queue.failed)
-      button(tools, tr('重试任务', 'Retry tasks'), () => run(action('retry', {})))
-  }
-  if (selected.length) button(tools, tr('切回基础模式', 'Switch to basic'), () => save([]))
-  const metric = group(intro, 'ai-metrics')
-  function updateMetrics({ counts, queue, usage, models }) {
-    metric.replaceChildren()
-    const total = (f) => usage.reduce((sum, row) => sum + f(row), 0)
-    for (const [label, value] of [
-      [tr('活跃记忆', 'Active'), counts.total],
-      [tr('已索引', 'Indexed'), counts.indexed],
-      [tr('待处理 / 失败', 'Pending / failed'), queue.pending + ' / ' + queue.failed],
-      [tr('今日调用', 'Calls today'), total((r) => r.calls)],
-      [tr('今日用量 · Token', 'Tokens today'), total((r) => r.input + r.output).toLocaleString()],
-    ]) {
-      const box = group(metric, 'ai-metric')
-      add(box, 'time', label)
-      add(box, 'b', value)
+  const { panel, updateMetrics } = controls(ctx, data, action, explain)
+  if (!panel) return
+  let refreshRecords
+  if (enabled.includes('chat') || enabled.includes('decision')) {
+    const log = add(panel, 'article', '')
+    const heading = group(log, 'row')
+    const label = add(heading, 'h2', tr('自动优化记录', 'Automatic optimizations'))
+    const nav = group(heading)
+    const hint = add(log, 'time', '')
+    const list = group(log, 'ai-results')
+    const types = {
+      score: tr('智能评分', 'Score'),
+      duplicate: tr('重复折叠', 'Duplicate folded'),
+      supersedes: tr('新规优先', 'Replacement'),
+      conflict: tr('冲突提示', 'Conflict'),
+      summary: tr('会话摘要', 'Summary'),
     }
-    for (const m of models) {
-      const { status, counter } = providerRows.get(m.role)
-      status.textContent = explain(tr, m.state) + (m.lastMs != null ? ' · ' + m.lastMs + ' ms' : '')
-      status.className =
-        m.state === 'ready' ? 'ai-ready' : m.ready && m.state !== 'untested' ? 'ai-issue' : ''
-      const used = usage.find((r) => r.role === m.role)
-      counter.hidden = !used
-      if (used)
-        counter.textContent =
-          tr('调用 ', 'Calls ') +
-          used.calls +
-          ' / ' +
-          data.limit +
-          tr(' · 失败 ', ' · Failed ') +
-          used.failed
-    }
-  }
-  if (legacy || policy.changed || paused || queue.retrying)
-    add(
-      intro,
-      'p',
-      legacy
+    let at = 0
+    const records = async (offset, state) => {
+      const { items, total } = await call('optimizations', { offset, limit: 10 })
+      if (!list.isConnected) return
+      at = offset
+      const expanded = new Set([...list.querySelectorAll('details[open]')].map((d) => d.dataset.id))
+      list.replaceChildren()
+      nav.replaceChildren()
+      label.textContent = tr('自动优化记录', 'Automatic optimizations') + ' · ' + total
+      if (offset)
+        button(nav, tr('上一页', 'Previous'), () => run(() => records(offset - 10, state)))
+      if (total > offset + items.length)
+        button(nav, tr('下一页', 'Next'), () => run(() => records(offset + 10, state)))
+      hint.textContent = total
         ? tr(
-            '请先在服务端关闭旧版 EMBEDDING_MODE。',
-            'Disable legacy EMBEDDING_MODE on the server first.',
+            '用于后续会话，原文仍可搜索。展开记录查看依据或撤销。',
+            'Used in future sessions. Originals remain searchable. Expand for evidence or undo.',
           )
-        : policy.changed
+        : state.queue.pending
           ? tr(
-              '模型或地址已变更。外发已停，请重新确认。',
-              'Provider changed. Review permissions to resume.',
+              '后台自动处理中，完成后会在这里显示。',
+              'Processing in the background. Results will appear here.',
             )
-          : paused
-            ? tr(
-                '后台已暂停。主动搜索和手动生成仍可调用模型。',
-                'Queue paused. Search and manual drafts are still available.',
-              )
-            : tr('等待自动重试的任务数为 ', 'Tasks waiting to retry · ') + queue.retrying,
-    ).className = 'signal'
-  const providers = group(intro, 'ai-providers')
-  const fields = {}
-  for (const m of models) {
-    const card = group(providers, 'ai-provider')
-    const [name, desc] = {
-      embedding: [
-        tr('语义检索', 'Semantic search'),
-        tr('搜索词与获准的记忆文本', 'Queries and approved memory text'),
-      ],
-      decision: [
-        tr('关系与评分', 'Relations and scores'),
-        tr('本范围内的记忆片段与更新时间', 'Scoped excerpts and timestamps'),
-      ],
-      chat: [
-        tr('核对摘要', 'Verified drafts'),
-        tr('手动生成，需开启关系与评分', 'On demand, requires decisions'),
-      ],
-    }[m.role]
-    fields[m.role] = input(
-      card,
-      name,
-      'checkbox',
-      !legacy && m.ready && (!selected.length || selected.includes(m.role)),
-      { disabled: legacy || !m.ready },
-    )
-    add(card, 'p', desc)
-    add(card, 'b', m.model)
-    add(card, 'time', m.origin || tr('等待服务端接入', 'Awaiting configuration'))
-    const info = group(card, 'row')
-    const status = add(info, 'span', '')
-    if (m.ready && !legacy) {
-      const probe = button(info, tr('测试', 'Test'), () => testModels([m]))
-      probeButtons.push(probe)
-      probe.title = tr('仅发送示例数据，会计入用量', 'Uses synthetic data and counts towards usage')
+          : tr(
+              '没有已应用的优化。新增或修改符合条件的记忆后，会自动处理。',
+              'No optimizations yet. Eligible new or edited memories are processed automatically.',
+            )
+      for (const item of items) {
+        const { id, kind, detail, source, peer } = item
+        const box = add(list, 'details', '')
+        box.dataset.id = String(id)
+        box.open = expanded.has(String(id))
+        const title = add(box, 'summary', '')
+        add(title, 'span', types[kind]).className = 'ai-tag active'
+        add(title, 'b', item.title + (source === peer ? '' : ' · ' + item.other))
+        add(title, 'time', kind === 'score' ? detail.rule + ' → ' + detail.value : date(item.at))
+        add(box, 'time', date(item.at) + ' · ' + source + (source !== peer ? ' / ' + peer : ''))
+        if (kind === 'summary') {
+          add(box, 'p', detail.summary)
+          add(
+            box,
+            'strong',
+            detail.verified
+              ? tr('引文与 Decision 复核通过', 'Verified with Decision')
+              : tr('摘自原文完整句子', 'Verbatim sentences'),
+          )
+          for (const e of detail.evidence)
+            add(box, 'time', (e.id === 'A' ? source : peer) + ' · ' + e.quote)
+        } else {
+          const why = {
+            score: tr(
+              '规则分占 70%，模型分占 30%。手动评分优先。',
+              '70% local rules and 30% model rating. Manual scores win.',
+            ),
+            duplicate:
+              tr('会话中折叠重复项，保留 ', 'Folded the duplicate in context. Kept ') + peer,
+            supersedes:
+              tr(
+                '较新的原文明确表示替代，优先使用 ',
+                'The newer source indicates a replacement. Prefer ',
+              ) + peer,
+            conflict: tr(
+              '两条说法有分歧，保留原文并在会话中提示。',
+              'Both sources remain with a conflict notice.',
+            ),
+          }
+          add(box, 'p', why[kind])
+          add(
+            box,
+            'time',
+            tr('模型置信度 ', 'Confidence ') + Math.round(detail.confidence * 100) + '%',
+          )
+        }
+        button(group(box), tr('撤销这项优化', 'Undo optimization'), () =>
+          ask(
+            tr('撤销自动优化', 'Undo automatic optimization'),
+            item.title +
+              ' · ' +
+              tr(
+                '保留原文，在来源更新前不再应用这项优化。',
+                'Keep the originals. Skip this optimization until the sources change.',
+              ),
+            action('undoAuto', { id }),
+          ),
+        )
+      }
     }
-    providerRows.set(m.role, { status, counter: add(card, 'time', '') })
-  }
-  updateMetrics(data)
-  const backfill = input(
-    intro,
-    tr('同时处理本范围的历史记忆', 'Include existing memories in this scope'),
-    'checkbox',
-    false,
-  )
-  backfill.parentNode.hidden = legacy || !counts.total || !models.some((m) => m.ready)
-  if (models.every((m) => m.state === 'unconfigured' || m.state === 'missing_key')) {
-    add(
-      intro,
-      'p',
-      tr(
-        '在服务端设置 AI_BASE_URL 和 AI_API_KEY 后重启。这里无需填写模型密钥。',
-        'Set AI_BASE_URL and AI_API_KEY on the server and restart. No model keys are entered here.',
-      ),
-    )
-  } else if (!legacy && models.some((m) => m.ready)) {
-    const controls = group(intro, 'ai-options')
-    intro.insertBefore(controls, backfill.parentNode)
-    const pending = button(
-      controls,
-      selected.length
-        ? tr('保存授权', 'Save permissions')
-        : tr('启用云端智能', 'Enable cloud intelligence'),
-      () => save(Object.keys(fields).filter((k) => fields[k].checked)),
-      true,
-    )
-    const sync = () => {
-      fields.chat.disabled =
-        !fields.decision.checked || !models.find((m) => m.role === 'chat').ready
-      if (fields.chat.disabled) fields.chat.checked = false
-      const changed = Object.entries(fields).some(
-        ([role, el]) => el.checked !== selected.includes(role),
-      )
-      pending.disabled =
-        !Object.values(fields).some((f) => f.checked) ||
-        (!policy.changed && !changed && !backfill.checked)
-      pending.textContent = backfill.checked
-        ? tr('授权并补建', 'Enable and index')
-        : selected.length
-          ? tr('保存授权', 'Save permissions')
-          : tr('启用云端智能', 'Enable cloud intelligence')
+    await records(0, data)
+    refreshRecords = async (state) => {
+      if (at === 0 && !list.querySelector('details[open]')) await records(0, state)
     }
-    backfill.onchange = sync
-    for (const field of Object.values(fields)) field.onchange = sync
-    sync()
   }
-  if (!legacy)
-    add(
-      intro,
-      'time',
-      tr(
-        '默认只处理后续新增或修改的内容。跳过受保护条目和匹配密钥规则的文本。测试只发送示例。用量按 UTC 每日统计。',
-        'Only new or edited text by default. Protected and detected sensitive text is skipped. Tests send samples only. Usage resets daily in UTC.',
-      ),
-    )
-  if (!enabled.includes('embedding') && data.vectors)
-    button(group(intro), tr('清理本地云端向量', 'Clear cached vectors'), () =>
-      ask(
-        tr('清理向量', 'Clear vectors'),
-        tr(
-          '删除本范围保存的云端向量，保留所有记忆原文。',
-          'Delete cached vectors for this scope and keep all text.',
-        ),
-        action('clearVectors', {}),
-      ),
-    )
-
+  watchQueue(ctx, data, panel, async (state) => {
+    updateMetrics(state)
+    await refreshRecords?.(state)
+  })
   if (changes.length || notes.length || scores.length) {
     const history = add(panel, 'article', '')
     add(history, 'h2', tr('已确认的变更', 'Accepted changes'))
@@ -373,8 +193,6 @@ export async function dashboard({
         undo: true,
       })
   }
-  if (!enabled.includes('decision')) return
-  const review = add(panel, 'article', '')
   const percent = (n) => Math.round(n * 100) + '%'
   const showDraft = async (box, params) => {
     box.replaceChildren()
@@ -387,6 +205,11 @@ export async function dashboard({
     try {
       draft = await call('draft', { revision, ...params })
       const latest = await call('status')
+      // Changing either source clears the result container while a request may still be in flight.
+      if (!box.contains(pending)) {
+        if (draft.ticket) await call('discard', { revision, ticket: draft.ticket })
+        return
+      }
       if (latest.policy.revision !== revision || latest.proof !== data.proof) {
         await refresh(
           tr('原文或授权已变化，请重新核对。', 'Source or permissions changed. Review again.'),
@@ -409,7 +232,13 @@ export async function dashboard({
       add(
         box,
         'p',
-        tr('仍有疑点，无法保存。', 'Unverified. Saving is disabled.') + draft.unresolved.join(' '),
+        (draft.manual
+          ? tr(
+              '仅核对了原文引用和数字，未启用 Decision，草稿仅供预览。',
+              'Only local quote and number checks ran. Preview only without Decision.',
+            )
+          : tr('仍有疑点，无法保存。', 'Unverified. Saving is disabled.')) +
+          draft.unresolved.join(' '),
       ).className = 'signal'
     } else {
       button(
@@ -435,11 +264,107 @@ export async function dashboard({
     )
   }
 
+  if (enabled.includes('chat')) {
+    const composer = add(add(panel, 'article', ''), 'details', '')
+    composer.className = 'ai-extra'
+    add(
+      composer,
+      'summary',
+      tr('可选工具 · 手动组合两条记忆', 'Optional · Combine two sources manually'),
+    )
+    add(
+      composer,
+      'time',
+      enabled.includes('decision')
+        ? tr(
+            '将两条已授权记忆的标题、描述和正文发给 Chat 生成草稿，再将来源、草稿和引文发给 Decision。各调用最多 1 次，复核通过后可单独保存。',
+            'Send both authorized titles, descriptions and bodies to Chat, then the sources, draft and quotes to Decision. Up to one call each. Verified drafts can be saved separately.',
+          )
+        : tr(
+            '将两条已授权记忆的标题、描述和正文发给 Chat。调用 1 次，仅生成预览，不写入记忆库。',
+            'Send both authorized titles, descriptions and bodies to Chat. One call for a preview. No changes are saved.',
+          ),
+    )
+    const fields = group(composer, 'ai-fields sources')
+    const tools = group(composer)
+    const result = group(composer, 'ai-draft')
+    const picks = []
+    const draft = button(
+      tools,
+      tr('生成摘要', 'Generate draft'),
+      () =>
+        run(async () => {
+          draft.disabled = true
+          try {
+            await showDraft(result, { ref: picks[0].ref, peer: picks[1].ref })
+          } finally {
+            sync()
+          }
+        }),
+      true,
+    )
+    const hint = add(tools, 'time', '')
+    function sync() {
+      draft.disabled = !picks[0] || !picks[1] || picks[0].ref.pk === picks[1].ref.pk
+      hint.textContent = draft.disabled
+        ? tr(
+            '请选两条不同的记忆。仅最近 50 个匹配项可选。',
+            'Choose different records. Showing up to 50 matches each.',
+          )
+        : ''
+    }
+    const initial = await call('sources', { revision })
+    for (const [i, id] of ['A', 'B'].entries()) {
+      const col = group(fields, 'editor')
+      const lookup = group(col, 'ai-filter')
+      const query = input(lookup, tr('来源 ', 'Source ') + id, 'search', '', {
+        maxLength: 200,
+        placeholder: tr('搜索已授权的记忆', 'Find eligible records'),
+      })
+      const pick = add(col, 'select', '')
+      pick.setAttribute('aria-label', tr('选择记忆 ', 'Select source ') + id)
+      const text = add(col, 'time', '')
+      function populate({ items }) {
+        pick.replaceChildren()
+        if (!items.length)
+          pick.add(
+            new Option(tr('无可用记忆，请检查历史授权', 'No match. Review history grants.'), ''),
+          )
+        items.forEach((item, j) =>
+          pick.add(new Option(item.title + ' · ' + item.ref.id, String(j))),
+        )
+        pick.disabled = !items.length
+        pick.onchange = () => {
+          picks[i] = items[pick.selectedIndex]
+          text.textContent = picks[i]?.excerpt || ''
+          result.replaceChildren()
+          sync()
+        }
+        pick.onchange()
+      }
+      const search = () =>
+        run(async () => populate(await call('sources', { revision, query: query.value })))
+      button(lookup, tr('筛选', 'Filter'), search)
+      query.onkeydown = (e) => {
+        if (e.key === 'Enter' && !e.isComposing) search()
+      }
+      populate(initial)
+      if (i && initial.items.length > 1) {
+        pick.selectedIndex = 1
+        pick.onchange()
+      }
+    }
+  }
+  if (!enabled.includes('decision')) return
+  const manual = add(add(panel, 'article', ''), 'details', '')
+  manual.className = 'ai-extra'
+  add(manual, 'summary', tr('判断详情与手动调整', 'Decision details and overrides'))
+  const review = group(manual, 'ai-review')
   const page = async (offset) => {
     const { items, total } = await call('review', { offset, limit: 10 })
     review.replaceChildren()
     const heading = group(review, 'row')
-    add(heading, 'h2', tr('智能建议', 'Suggestions') + ' · ' + total)
+    add(heading, 'h2', tr('判断详情', 'Decisions') + ' · ' + total)
     const nav = group(heading)
     if (offset) button(nav, tr('上一页', 'Previous'), () => run(() => page(offset - 10)))
     if (total > offset + items.length)
@@ -458,7 +383,11 @@ export async function dashboard({
       const summary = add(
         section,
         'summary',
-        item.title + ' · ' + tr('建议分 ', 'Score ') + item.suggested,
+        item.title +
+          ' · ' +
+          (item.automatic != null
+            ? tr('自动评分 ', 'Automatic score ') + item.automatic
+            : tr('建议分 ', 'Score ') + item.suggested),
       )
       const relations = {
         duplicate: tr('可能重复', 'Duplicate'),
@@ -509,6 +438,8 @@ export async function dashboard({
           ),
         ).className = 'signal'
       if (item.manual) add(section, 'time', tr('保留手动分', 'Manual score takes precedence'))
+      else if (item.automatic != null)
+        add(section, 'time', tr('评分已自动生效。', 'Score applied automatically.'))
       else if (item.adopted == null)
         button(section, tr('采纳建议分', 'Accept score'), () =>
           ask(
@@ -553,7 +484,15 @@ export async function dashboard({
         const tools = group(section)
         const box = group(section, 'ai-draft')
         const refs = { ref: item.ref, peer: pair.ref }
-        if (enabled.includes('chat') && !item.truncated && !pair.truncated) {
+        if (enabled.includes('chat') && pair.canDraft && !item.truncated && !pair.truncated) {
+          add(
+            section,
+            'time',
+            tr(
+              '生成会把两条来源发给 Chat，再将来源、草稿和引文发给 Decision，各最多调用 1 次。',
+              'Drafting sends both sources to Chat and the sources, draft and quotes to Decision. Up to one call each.',
+            ),
+          )
           const draft = button(
             tools,
             tr('生成核对摘要', 'Draft summary'),

@@ -20,6 +20,29 @@ export function installAI(sql) {
     );
     CREATE INDEX IF NOT EXISTS ix_ai_scope_page ON memories(scope_key,pk);
     CREATE INDEX IF NOT EXISTS ix_ai_jobs_ready ON ai_jobs(run_at,kind);
+    -- A validated generation awaiting its second model. Tie its lifetime to
+    -- the queue entry, retaining only the draft facts, not a copy of both inputs.
+    CREATE TABLE IF NOT EXISTS ai_verifications (
+      pk INTEGER PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'chat' CHECK(kind='chat'),
+      peer INTEGER NOT NULL REFERENCES memories(pk) ON DELETE CASCADE,
+      version INTEGER NOT NULL, peer_version INTEGER NOT NULL,
+      revision INTEGER NOT NULL, facts TEXT NOT NULL,
+      FOREIGN KEY(pk,kind) REFERENCES ai_jobs(pk,kind) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS ix_verify_peer ON ai_verifications(peer);
+    CREATE TRIGGER IF NOT EXISTS ai_verify_source AFTER UPDATE OF version,is_protected,
+      archived_at,deleted_at,title,description,body ON memories
+    BEGIN
+      DELETE FROM ai_verifications WHERE pk=NEW.pk OR peer=NEW.pk;
+    END;
+    CREATE TRIGGER IF NOT EXISTS ai_verify_policy AFTER UPDATE OF revision ON ai_policy
+    BEGIN
+      DELETE FROM ai_verifications WHERE pk IN (SELECT pk FROM memories WHERE scope_key=NEW.scope_key);
+    END;
+    CREATE TRIGGER IF NOT EXISTS ai_verify_job AFTER UPDATE OF revision ON ai_jobs
+    BEGIN
+      DELETE FROM ai_verifications WHERE pk=NEW.pk AND revision<>NEW.revision;
+    END;
     CREATE TABLE IF NOT EXISTS ai_reports (
       pk INTEGER PRIMARY KEY REFERENCES memories(pk) ON DELETE CASCADE,
       version INTEGER NOT NULL, report TEXT NOT NULL, at INTEGER NOT NULL
@@ -33,9 +56,55 @@ export function installAI(sql) {
       pk INTEGER PRIMARY KEY REFERENCES memories(pk) ON DELETE CASCADE,
       version INTEGER NOT NULL, value INTEGER NOT NULL
     );
+    -- Derived context only. Never place generated text in memories, FTS or the embedding queue.
+    CREATE TABLE IF NOT EXISTS ai_auto (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      pk INTEGER NOT NULL REFERENCES memories(pk) ON DELETE CASCADE,
+      peer INTEGER NOT NULL REFERENCES memories(pk) ON DELETE CASCADE,
+      kind TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL,
+      disabled INTEGER NOT NULL DEFAULT 0, UNIQUE(pk,peer,kind)
+    );
+    CREATE INDEX IF NOT EXISTS ix_auto_peer ON ai_auto(peer,kind);
+    CREATE INDEX IF NOT EXISTS ix_auto_primary ON ai_auto(pk,kind);
+    -- Withdraw projections generated before the condition and replacement checks.
+    -- Never delete an explicit undo or enqueue new external calls on upgrade.
+    DELETE FROM ai_auto WHERE disabled=0 AND kind IN ('summary','supersedes')
+      AND json_extract(detail,'$.guarded') IS NULL;
+    DROP TRIGGER IF EXISTS ai_auto_invalidate;
+    CREATE TRIGGER ai_auto_invalidate
+    AFTER UPDATE OF title,description,body,deleted_at,archived_at,is_protected ON memories
+    WHEN OLD.title<>NEW.title OR OLD.description<>NEW.description OR OLD.body<>NEW.body
+      OR OLD.deleted_at IS NOT NEW.deleted_at OR OLD.archived_at IS NOT NEW.archived_at
+      OR OLD.is_protected<>NEW.is_protected
+    BEGIN
+      -- A paired result consumed both jobs. Revisit only the surviving source
+      -- under its existing grant. The worker checks the role and version again.
+      INSERT OR IGNORE INTO ai_jobs(pk,kind,version,revision,run_at)
+        SELECT m.pk,'chat',m.version,p.revision,0 FROM ai_auto x
+        JOIN memories m ON m.pk=CASE WHEN x.pk=NEW.pk THEN x.peer ELSE x.pk END
+        JOIN ai_allowed g ON g.pk=m.pk AND g.version=m.version
+        JOIN ai_policy p ON p.scope_key=m.scope_key
+        WHERE x.kind='summary' AND x.disabled=0 AND x.pk<>x.peer AND (x.pk=NEW.pk OR x.peer=NEW.pk)
+          AND m.scope_key=NEW.scope_key AND m.is_protected=0
+          AND m.deleted_at IS NULL AND m.archived_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM ai_auto s WHERE s.pk=m.pk AND s.peer=m.pk AND s.kind='summary');
+      DELETE FROM ai_auto WHERE pk=NEW.pk OR peer=NEW.pk;
+    END;
+    DROP TRIGGER IF EXISTS ai_auto_manual;
+    CREATE TRIGGER ai_auto_manual
+    AFTER UPDATE OF manual_score,expires_at ON memories
+    WHEN OLD.manual_score IS NOT NEW.manual_score OR OLD.expires_at IS NOT NEW.expires_at
+    BEGIN
+      DELETE FROM ai_auto WHERE disabled=0 AND (pk=NEW.pk OR peer=NEW.pk) AND
+        (pk<>peer OR (kind='score' AND OLD.manual_score IS NOT NEW.manual_score));
+    END;
+    CREATE TRIGGER IF NOT EXISTS ai_auto_ignore AFTER INSERT ON dismissed_pairs
+    BEGIN
+      DELETE FROM ai_auto WHERE (pk=NEW.a AND peer=NEW.b) OR (pk=NEW.b AND peer=NEW.a);
+    END;
     CREATE TABLE IF NOT EXISTS ai_allowed (
       pk INTEGER PRIMARY KEY REFERENCES memories(pk) ON DELETE CASCADE,
-      version INTEGER NOT NULL
+      version INTEGER NOT NULL, extras TEXT NOT NULL DEFAULT '[]'
     );
     CREATE TABLE IF NOT EXISTS ai_notes (
       pk INTEGER PRIMARY KEY REFERENCES memories(pk) ON DELETE CASCADE,
@@ -48,6 +117,11 @@ export function installAI(sql) {
       latest INTEGER NOT NULL REFERENCES memories(pk) ON DELETE CASCADE,
       effective INTEGER NOT NULL, UNIQUE(prior), UNIQUE(latest)
     );
+    DROP TRIGGER IF EXISTS ai_auto_schedule;
+    CREATE TRIGGER ai_auto_schedule AFTER INSERT ON ai_changes
+    BEGIN
+      DELETE FROM ai_auto WHERE disabled=0 AND pk<>peer AND (pk IN (NEW.prior,NEW.latest) OR peer IN (NEW.prior,NEW.latest));
+    END;
     CREATE TEMP VIEW recalled AS
       SELECT m.* FROM memories m WHERE m.deleted_at IS NULL AND m.archived_at IS NULL
         AND NOT EXISTS(SELECT 1 FROM ai_changes WHERE prior=m.pk AND effective<=khm_now())
@@ -73,4 +147,23 @@ export function installAI(sql) {
       DELETE FROM ai_notes WHERE pk=NEW.pk;
     END;
   `)
+  // Older previews cached a blended score. Recover the original model rating
+  // where possible and otherwise let the ordinary time-based rules take over.
+  sql.exec(`
+    UPDATE ai_auto AS a SET detail=json_set(detail,'$.rating',
+      (SELECT json_extract(r.report,'$.importance.score') FROM ai_reports r WHERE r.pk=a.pk))
+      WHERE kind='score' AND disabled=0 AND json_extract(detail,'$.rating') IS NULL;
+    DELETE FROM ai_auto WHERE kind='score' AND disabled=0 AND json_extract(detail,'$.rating') IS NULL;
+  `)
+  // Grants issued before independent switches only cover the roles authorized at the time.
+  if (
+    !sql
+      .prepare('PRAGMA table_info(ai_allowed)')
+      .all()
+      .some((c) => c.name === 'extras')
+  ) {
+    sql.exec(`ALTER TABLE ai_allowed ADD COLUMN extras TEXT NOT NULL DEFAULT '[]';
+      UPDATE ai_allowed SET extras=COALESCE((SELECT p.roles FROM memories m
+        JOIN ai_policy p ON p.scope_key=m.scope_key WHERE m.pk=ai_allowed.pk),'[]')`)
+  }
 }

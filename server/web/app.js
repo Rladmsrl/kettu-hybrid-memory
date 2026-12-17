@@ -10,6 +10,8 @@ const limit = 12
 const date = (ms) => new Date(ms).toLocaleString()
 const scopeKey = () => el('scope').value
 let view = 'active'
+let aiTab = 'features'
+let openConnection = ''
 const scope = () => {
   const key = scopeKey()
   if (key === 'global') return { layer: 'global' }
@@ -42,6 +44,8 @@ function lock() {
     el(key).replaceChildren()
   el('query').value = el('token').value = ''
   view = 'active'
+  aiTab = 'features'
+  openConnection = ''
   el('confirm').close()
   el('accept').onclick = null
   el('library').hidden = el('lock').hidden = true
@@ -58,7 +62,11 @@ async function request(route, data) {
     headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
     body: JSON.stringify(data),
   })
-  if (!res.ok) throw new Error(String(res.status))
+  if (!res.ok) {
+    const error = new Error(String(res.status))
+    if (route === 'ai/connection') error.reason = (await res.json()).code
+    throw error
+  }
   const result = await res.json()
   signal.throwIfAborted()
   return result
@@ -82,7 +90,10 @@ async function run(task) {
             '记录或策略已变化，或条目受保护。请刷新后重新核对。',
             'Record or policy changed, or protected. Refresh and review again.',
           )
-        : tr('请求失败，请检查服务并刷新列表。', 'Request failed. Check the server and refresh.')
+        : err.reason
+          ? explain(tr, err.reason)
+          : tr('请求失败，请检查服务并刷新列表。', 'Request failed. Check the server and refresh.')
+    el('error').scrollIntoView({ block: 'nearest' })
   }
 }
 
@@ -111,14 +122,17 @@ function input(parent, label, type, value, attrs = {}) {
   Object.assign(field, attrs)
   return field
 }
-function ask(title, message, task) {
+function ask(title, message, task, global = false) {
   el('confirm-title').textContent = title
-  el('confirm-message').textContent = scopeKey() + ' · ' + message
+  el('confirm-message').textContent =
+    (global ? tr('全站', 'Server-wide') : el('scope').selectedOptions[0].text) + ' · ' + message
   el('accept').onclick = () => {
     el('confirm').close()
     run(task)
   }
+  el('confirm').classList.toggle('long-message', message.length > 260)
   el('confirm').showModal()
+  el('confirm-message').scrollTop = 0
 }
 el('cancel').onclick = () => el('confirm').close()
 el('confirm').onclose = () => {
@@ -173,11 +187,13 @@ function record(parent, item, prefix = '') {
       'time',
       tr('重要性 ', 'Importance ') +
         item.score +
-        (item.accepted
-          ? tr('（已采纳）', ' (accepted)')
-          : item.manualScore == null
-            ? ''
-            : tr('（手动）', ' (manual)')) +
+        (item.automatic
+          ? tr('（智能评分）', ' (automatic)')
+          : item.accepted
+            ? tr('（已采纳）', ' (accepted)')
+            : item.manualScore == null
+              ? ''
+              : tr('（手动）', ' (manual)')) +
         (item.expiresAt == null ? '' : tr(' · 到期 ', ' · Expires ') + date(item.expiresAt)),
     )
   }
@@ -282,15 +298,20 @@ function properties(box, item) {
     'time',
     item.manualScore !== null
       ? tr('手动评分，清空后恢复自动评分。', 'Manual score. Clear to use automatic scoring.')
-      : item.accepted
-        ? tr('已采纳智能建议分。可在智能设置中撤销。', 'Accepted score. Undo in Intelligence.')
-        : tr('基础 45 · 时效 +', 'Base 45 · Recency +') +
-          item.fresh +
-          ' · ' +
-          hint +
-          ' ' +
-          (item.signal > 0 ? '+' : '') +
-          item.signal,
+      : item.automatic
+        ? tr(
+            '智能评分已自动应用。可在「优化记录与用量」中撤销。',
+            'Automatic score applied. Undo under Activity & usage.',
+          )
+        : item.accepted
+          ? tr('已采纳智能建议分。可在智能设置中撤销。', 'Accepted score. Undo in Intelligence.')
+          : tr('基础 45 · 时效 +', 'Base 45 · Recency +') +
+            item.fresh +
+            ' · ' +
+            hint +
+            ' ' +
+            (item.signal > 0 ? '+' : '') +
+            item.signal,
   )
   const form = add(box, 'form', '')
   form.className = 'editor'
@@ -602,6 +623,11 @@ async function list(start) {
   el('settings').hidden = !settings
   el('organize').setAttribute('aria-pressed', String(view === 'settings'))
   el('ai').setAttribute('aria-pressed', String(view === 'ai'))
+  el('library').classList.toggle('intelligence', view === 'ai')
+  el('ai').textContent =
+    view === 'ai' ? tr('返回记忆库', 'Back to library') : tr('智能设置', 'Intelligence')
+  document.querySelector('.heading h1').textContent =
+    view === 'ai' ? tr('智能设置', 'Intelligence') : tr('记忆库', 'Memory library')
   for (const node of el('views').children)
     node.setAttribute('aria-current', String(node.dataset.view === view))
   el('prev').disabled = el('next').disabled = true
@@ -645,6 +671,13 @@ async function list(start) {
     const target = scope()
     return dashboard({
       root: el('settings'),
+      tab: aiTab,
+      openConnection,
+      selectTab: (next, role = '') => {
+        aiTab = next
+        openConnection = role
+        run(() => list(0))
+      },
       key: scopeKey(),
       tr,
       add,
@@ -675,7 +708,14 @@ async function list(start) {
   if (page.mode && params.query) {
     el('notice').textContent =
       page.mode === 'semantic'
-        ? tr('关键词与语义联合检索', 'Hybrid search')
+        ? [
+            tr('关键词与语义联合检索', 'Hybrid search'),
+            page.reranked && tr('已重排', 'Reranked'),
+            page.rerankIssue &&
+              tr('已跳过重排 · ', 'Rerank skipped · ') + explain(tr, page.rerankIssue),
+          ]
+            .filter(Boolean)
+            .join(' · ')
         : [tr('关键词检索', 'Keyword search'), page.fallback && explain(tr, page.fallback)]
             .filter(Boolean)
             .join(' · ')
@@ -721,6 +761,8 @@ async function list(start) {
     )
 }
 function switchView(next) {
+  aiTab = 'features'
+  openConnection = ''
   view = next
   el('query').value = ''
   run(() => list(0))

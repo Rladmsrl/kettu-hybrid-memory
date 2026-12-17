@@ -1,5 +1,5 @@
 import { installAI } from './ai-schema.mjs'
-import { priorityHint, importance } from './rules.mjs'
+import { priorityHint, importance, combinedScore } from './rules.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -94,6 +94,7 @@ export class MemoryDatabase {
     this.db = new DatabaseSync(dbPath)
     // SQLite lower() handles ASCII only. Match the active search's Unicode conversion.
     this.db.function('khm_lower', { deterministic: true }, (text) => text.toLowerCase())
+    this.db.function('combined_score', { deterministic: true }, combinedScore)
     this.db.function(
       'session_score',
       { deterministic: true },

@@ -1,5 +1,14 @@
 import { createHash } from 'node:crypto'
-import { DAY, contentKey, describe, reference, facts, conflict, riskyDifference } from './rules.mjs'
+import {
+  DAY,
+  combinedScore,
+  contentKey,
+  describe,
+  reference,
+  facts,
+  conflict,
+  riskyDifference,
+} from './rules.mjs'
 import { closeText } from './similar.mjs'
 
 export class MemoryServiceError extends Error {
@@ -95,6 +104,7 @@ function page(p) {
 // Construct per operation so a request has one immutable scope and time, including preview.
 export class Organizer {
   constructor(service, key) {
+    this.ai = service.ai
     this.db = service.db
     this.sql = this.db.db
     this.key = key
@@ -107,19 +117,58 @@ export class Organizer {
   }
 
   context(limit) {
-    if (!this.policy().ranking) return this.db.listActiveByScope(this.key, 0, limit)
-    // Rank inside SQLite. Only materialize the requested page of summaries.
+    const enabled = this.ai?.policy(this.key).enabled || []
+    const decision = enabled.includes('decision')
+    const chat = enabled.includes('chat')
+    const ranking = this.policy().ranking
+    if (!ranking && !decision && !chat) return this.db.listActiveByScope(this.key, 0, limit)
+    // Apply derived data only to the session projection. The library, FTS and exports keep every original.
+    const where =
+      ` FROM recalled m WHERE m.scope_key=? AND ${active}` +
+      (decision
+        ? ` AND NOT EXISTS (SELECT 1 FROM ai_auto x WHERE x.pk=m.pk AND x.disabled=0
+        AND x.kind IN ('duplicate','supersedes'))`
+        : '')
+    const rating = decision
+      ? "(SELECT json_extract(detail,'$.rating') FROM ai_auto WHERE pk=m.pk AND kind='score' AND disabled=0)"
+      : 'NULL'
+    const order = ranking
+      ? `m.is_protected DESC, coalesce(m.manual_score,
+      (SELECT value FROM ai_scores WHERE pk=m.pk AND version=m.version),
+       combined_score(session_score(m.priority_hint,m.updated_at,?),${rating})) DESC,`
+      : ''
     const rows = this.sql
       .prepare(
-        `SELECT id,title,description,updated_at FROM recalled
-      WHERE scope_key=? AND ${active}
-      ORDER BY is_protected DESC, coalesce(manual_score,(SELECT value FROM ai_scores WHERE pk=recalled.pk AND version=recalled.version),session_score(priority_hint,updated_at,?)) DESC,
-        updated_at DESC,pk DESC LIMIT ?`,
+        'SELECT m.pk,m.id,m.title,m.description,m.updated_at' +
+          where +
+          ` ORDER BY ${order}m.updated_at DESC,m.pk DESC LIMIT ?`,
       )
-      .all(this.key, this.now, limit)
-    const total = this.sql
-      .prepare('SELECT count(*) AS n FROM recalled WHERE scope_key=? AND ' + active)
-      .get(this.key).n
+      .all(this.key, ...(ranking ? [this.now] : []), limit)
+    const total = this.sql.prepare('SELECT count(*) AS n' + where).get(this.key).n
+    if ((decision || chat) && rows.length) {
+      const byId = new Map(rows.map((r) => [r.pk, r]))
+      const pkList = JSON.stringify([...byId.keys()])
+      const annotations = this.sql
+        .prepare(
+          `SELECT a.kind,a.pk,a.peer,m.id,p.id AS other,
+        json_extract(a.detail,'$.summary') AS summary FROM ai_auto a
+        JOIN memories m ON m.pk=a.pk JOIN memories p ON p.pk=a.peer
+        WHERE a.disabled=0 AND m.scope_key=? AND p.scope_key=?
+        AND (a.pk IN (SELECT value FROM json_each(?)) OR a.peer IN (SELECT value FROM json_each(?)))
+        AND a.kind IN ('summary','conflict') ORDER BY a.id`,
+        )
+        .all(this.key, this.key, pkList, pkList)
+      for (const a of annotations) {
+        const first = byId.get(a.pk),
+          second = byId.get(a.peer)
+        if (a.kind === 'conflict' && decision) {
+          if (first) first.conflict = a.other
+          if (second) second.conflict = a.id
+        } else if (a.kind === 'summary' && chat && first) {
+          first.digest = a.pk === a.peer ? a.summary : '[关联 ' + a.other + '] ' + a.summary
+        }
+      }
+    }
     return { rows, total }
   }
 
@@ -178,6 +227,19 @@ export class Organizer {
     if (accepted && row.manual_score === null) {
       item.score = accepted.value
       item.accepted = true
+    } else if (
+      row.manual_score === null &&
+      this.ai?.policy(this.key).enabled.includes('decision')
+    ) {
+      const auto = this.sql
+        .prepare(
+          "SELECT json_extract(detail,'$.rating') AS rating FROM ai_auto WHERE pk=? AND kind='score' AND disabled=0",
+        )
+        .get(row.pk)
+      if (auto) {
+        item.score = combinedScore(item.score, auto.rating)
+        item.automatic = true
+      }
     }
     return item
   }
@@ -524,7 +586,7 @@ export class Organizer {
 export function pauseStagedPolicies(db) {
   db.transaction(() => {
     db.db.exec(
-      'DELETE FROM ai_allowed; DELETE FROM ai_jobs; DELETE FROM ai_policy; DELETE FROM ai_reports;',
+      'DELETE FROM ai_allowed; DELETE FROM ai_jobs; DELETE FROM ai_policy; DELETE FROM ai_reports; DELETE FROM ai_auto;',
     )
     for (const { scope_key: key } of db.db.prepare('SELECT scope_key FROM organization').all()) {
       const org = new Organizer({ db, now: Date.now }, key)

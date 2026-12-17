@@ -18,6 +18,12 @@ export function priorityHint(row) {
   return 'normal'
 }
 
+// Only a manual or accepted score is fixed. Keep the model's 0–4 rating
+// separate from the time-dependent rule component until the instant of use.
+export function combinedScore(rule, rating) {
+  return rating == null ? rule : Math.round(rule * 0.7 + rating * 7.5)
+}
+
 export function importance(row, now) {
   const age = Math.max(0, now - row.updated_at)
   const fresh = age < 7 * DAY ? 15 : age < 30 * DAY ? 10 : age < 90 * DAY ? 5 : 0

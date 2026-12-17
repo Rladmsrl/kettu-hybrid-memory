@@ -30,5 +30,9 @@ services:
       AI_CHAT_URL: "${AI_CHAT_URL:-}"
       AI_CHAT_API_KEY: "${AI_CHAT_API_KEY:-}"
       AI_CHAT_MODEL: "${AI_CHAT_MODEL:-}"
+      AI_RERANK_URL: "${AI_RERANK_URL:-}"
+      AI_RERANK_MODEL: "${AI_RERANK_MODEL:-}"
+      AI_RERANK_API_KEY: "${AI_RERANK_API_KEY:-}"
+      AI_ALLOWED_ORIGINS: "${AI_ALLOWED_ORIGINS:-}"
     volumes:
       - ./data:/data
