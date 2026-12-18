@@ -10,6 +10,7 @@ import {
   riskyDifference,
 } from './rules.mjs'
 import { closeText } from './similar.mjs'
+import { eligible } from './judgment.mjs'
 
 export class MemoryServiceError extends Error {
   constructor(code, message, status = 400) {
@@ -150,7 +151,7 @@ export class Organizer {
       const pkList = JSON.stringify([...byId.keys()])
       const annotations = this.sql
         .prepare(
-          `SELECT a.kind,a.pk,a.peer,m.id,p.id AS other,
+          `SELECT a.kind,a.pk,a.peer,m.id,m.version AS v1,p.id AS other,p.version AS v2,
         json_extract(a.detail,'$.summary') AS summary FROM ai_auto a
         JOIN memories m ON m.pk=a.pk JOIN memories p ON p.pk=a.peer
         WHERE a.disabled=0 AND m.scope_key=? AND p.scope_key=?
@@ -159,6 +160,12 @@ export class Organizer {
         )
         .all(this.key, this.key, pkList, pkList)
       for (const a of annotations) {
+        if (
+          this.ai &&
+          (!this.ai.eligibilityFor(a.pk, a.v1).canSend ||
+            !this.ai.eligibilityFor(a.peer, a.v2).canSend)
+        )
+          continue
         const first = byId.get(a.pk),
           second = byId.get(a.peer)
         if (a.kind === 'conflict' && decision) {
@@ -240,6 +247,15 @@ export class Organizer {
         item.score = combinedScore(item.score, auto.rating)
         item.automatic = true
       }
+    }
+    if (
+      this.ai &&
+      !this.ai.legacy &&
+      !row.is_protected &&
+      this.ai.policy(this.key).selected.includes('embedding') &&
+      !eligible(row)
+    ) {
+      item.cloudSkipped = 'sensitive'
     }
     return item
   }

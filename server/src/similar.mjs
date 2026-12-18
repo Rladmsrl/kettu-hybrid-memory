@@ -48,7 +48,9 @@ export function similarItems(db, source, client) {
       row.body === source.body
     const overlap = exact ? 1 : dice(pairs, grams(text(row)))
     const cosine =
-      compatible && row.vector && (!client.scoped || (row.allowed && !row.is_protected))
+      compatible &&
+      row.vector &&
+      (!client.scoped || (row.allowed && !row.is_protected && (!client.allowed || client.allowed(row))))
         ? cosineSimilarity(vector, row.vector)
         : null
     if (!exact && !(pairs.size >= 5 && overlap >= 0.8) && !(cosine >= 0.93)) continue

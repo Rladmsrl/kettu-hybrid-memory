@@ -8,7 +8,7 @@ import { HybridMemoryService } from '../src/service.mjs'
 import { createMemoryHttpServer } from '../src/http.mjs'
 import { pauseStagedPolicies } from '../src/organize.mjs'
 import { modelConfig, roles, answersFor } from '../src/models.mjs'
-import { verifyDraft } from '../src/judgment.mjs'
+import { blockedText, verifyDraft } from '../src/judgment.mjs'
 import { modelEnv, mockModels, scope, samples } from './mock-models.mjs'
 
 const project = { layer: 'project', projectKey: 'review' }
@@ -33,7 +33,13 @@ function fixture(
   const ai = (action, data = {}) => service.intelligent(action, { scope, ...data })
   const configure = async (selected = roles, backfill = false) => {
     const { proof, policy } = await ai('status')
-    return ai('configure', { proof, revision: policy.revision, roles: selected, backfill })
+    return ai('configure', {
+      proof,
+      revision: policy.revision,
+      roles: selected,
+      backfill,
+      siteWide: true,
+    })
   }
   const drain = async () => {
     for (let i = 0; i < 25; i++) if (!(await service.ai.tick())) return
@@ -104,7 +110,7 @@ test('no key, no opt-in, no outbound data, stale confirmation rejected', async (
   const before = await f.ai('status')
   await f.service.create(samples[0])
   await assert.rejects(
-    f.ai('configure', { proof: before.proof, revision: 0, roles, backfill: true }),
+    f.ai('configure', { proof: before.proof, revision: 0, roles, backfill: true, siteWide: true }),
     { code: 'conflict' },
   )
   assert.equal((await f.service.list({ scope, query: '发布' })).total, 1)
@@ -120,7 +126,7 @@ test('no key, no opt-in, no outbound data, stale confirmation rejected', async (
   assert.equal((await anon.ai('probe', { role: 'chat' })).issue, 'cancelled')
 })
 
-test('only new, non-sensitive, in-scope content can be queued or used as a peer', async (t) => {
+test('only new, non-sensitive content is queued site-wide while peers stay scope bound', async (t) => {
   const f = fixture(t)
   await f.service.create(samples[0])
   await f.configure()
@@ -134,27 +140,25 @@ test('only new, non-sensitive, in-scope content can be queued or used as a peer'
   await f.service.create({ ...samples[0], id: 'guard' })
   const { item } = f.service.manage('info', { scope, id: 'guard' })
   f.service.manage('edit', { scope, ref: item.ref, changes: { protected: true } })
-  assert.equal((await f.ai('status')).queue.pending, 3)
+  assert.equal((await f.ai('status')).queue.pending, 6)
   assert.equal(f.service.getSessionContext({ scope }).total, 4)
   assert.equal(f.calls.length, 0)
   await f.drain()
-  assert.equal(f.calls.length, 4)
-  assert.doesNotMatch(JSON.stringify(f.calls), /周三|secret-value/)
+  assert.equal(f.calls.length, 8)
+  assert.doesNotMatch(JSON.stringify(f.calls), /secret-value/)
   assert.deepEqual((await f.ai('review')).items[0].pairs, [])
   assert.equal((await f.service.list({ scope, query: 'release-fri' })).fallback, 'exact')
   assert.equal((await f.service.list({ scope, query: 'API_KEY=abc' })).fallback, 'private')
-  assert.equal((await f.service.list({ scope: project, query: '发布' })).mode, 'keyword')
-  assert.equal(f.calls.length, 4)
+  assert.equal((await f.service.list({ scope: project, query: '发布' })).mode, 'semantic')
   assert.equal((await f.service.list({ scope, query: modelEnv.AI_API_KEY })).fallback, 'private')
-  assert.equal(f.calls.length, 4)
   assert.deepEqual(
     (await f.service.list({ scope, query: '上线日期' })).items.map((r) => r.id),
     ['release-fri'],
   )
-  assert.equal(f.service.getStatus().embeddedCount, 1)
+  assert.equal(f.service.getStatus().embeddedCount, 2)
   await f.configure([])
   assert.equal((await f.service.list({ scope, query: '上线日期' })).total, 0)
-  await f.ai('clearVectors', { revision: 2 })
+  await f.ai('clearVectors', { revision: 2, siteWide: true })
   assert.equal((await f.ai('status')).vectors, 0)
 })
 
@@ -275,10 +279,10 @@ test('provider failures stay isolated, malformed answers fail closed, budget sur
   assert.equal(status.models[1].state, 'limited')
   assert.doesNotMatch(JSON.stringify(status), /sensitive upstream/)
   assert.equal((await f.service.list({ scope, query: '上线日期' })).mode, 'semantic')
-  await f.ai('pause', { revision: 1, paused: true })
+  await f.ai('pause', { revision: 1, paused: true, siteWide: true })
   f.advance(31000)
   assert.equal(await f.service.ai.tick(), false)
-  await f.ai('pause', { revision: 1, paused: false })
+  await f.ai('pause', { revision: 1, paused: false, siteWide: true })
   assert.equal(await f.service.ai.tick(), true)
   const b = fixture(t, { env: { ...modelEnv, AI_DAILY_LIMIT: '1' } })
   await b.configure(['embedding'])
@@ -528,18 +532,24 @@ test('all reads use one instant when the clock crosses a scheduled change', asyn
 test('testing and reauthorizing preserve pause, malformed backfill flags cannot reset jobs', async (t) => {
   const f = fixture(t)
   await f.configure()
-  await f.ai('pause', { paused: true, revision: 1 })
+  await f.ai('pause', { paused: true, revision: 1, siteWide: true })
   await f.service.create(samples[0])
   const before = await f.ai('status')
   await assert.rejects(
-    f.ai('configure', { roles, proof: before.proof, revision: 1, backfill: 'false' }),
+    f.ai('configure', {
+      roles,
+      proof: before.proof,
+      revision: 1,
+      backfill: 'false',
+      siteWide: true,
+    }),
     { code: 'invalid_params' },
   )
   assert.equal((await f.ai('status')).queue.pending, 3)
   await f.configure(roles, true)
   assert.ok((await f.ai('status')).policy.paused)
   assert.equal(await f.service.ai.tick(), false)
-  await f.ai('pause', { paused: false, revision: 2 })
+  await f.ai('pause', { paused: false, revision: 2, siteWide: true })
   await f.drain()
   assert.equal(f.calls.length, 4)
 })
@@ -561,7 +571,7 @@ test('backfill confirmation detects different records with the same count, last 
   assert.deepEqual(before.counts, after.counts)
   assert.notEqual(before.proof, after.proof)
   await assert.rejects(
-    f.ai('configure', { revision: 0, roles, backfill: true, proof: before.proof }),
+    f.ai('configure', { revision: 0, roles, backfill: true, proof: before.proof, siteWide: true }),
     { code: 'conflict' },
   )
   assert.equal((await f.ai('status')).queue.pending, 0)
@@ -704,7 +714,7 @@ test('restarting with a changed dimension cannot mix incompatible vectors, clear
   assert.equal(result.fallback, 'invalid_response')
   assert.equal(result.total, 1)
   await f.configure([])
-  await f.ai('clearVectors', { revision: 2 })
+  await f.ai('clearVectors', { revision: 2, siteWide: true })
   await f.configure(['embedding'], true)
   await f.drain()
   assert.equal((await f.ai('status')).counts.indexed, 1)
@@ -726,7 +736,7 @@ test('unknown failures stop after five attempts and explicit retry recovers the 
   assert.equal(f.calls.length, 5)
   assert.equal((await f.ai('status')).queue.failed, 1)
   failed = false
-  await f.ai('retry', { revision: 1 })
+  await f.ai('retry', { revision: 1, siteWide: true })
   await f.drain()
   assert.equal(f.calls.length, 6)
   assert.equal((await f.ai('status')).counts.indexed, 1)
@@ -996,11 +1006,10 @@ test('reuse is explicit and bound to the same Bailian workspace and role path', 
   assert.equal(f.calls.length, 2)
 })
 
-test('editing an active endpoint invalidates exactly the affected authorizations, even after revert', async (t) => {
+test('editing an active endpoint invalidates affected site authorization, even after revert', async (t) => {
   const f = fixture(t)
   await f.configure(['embedding', 'chat'])
-  const p = await f.ai('status', { scope: project })
-  await f.ai('configure', { scope: project, revision: 0, proof: p.proof, roles: ['embedding'] })
+  assert.deepEqual((await f.ai('status', { scope: project })).policy.enabled, ['embedding', 'chat'])
   const change = async (fields) =>
     f.ai('connection', {
       role: 'chat',
@@ -1014,10 +1023,18 @@ test('editing an active endpoint invalidates exactly the affected authorizations
     apiKey: 'demo-chat-key',
   })
   assert.equal((await f.ai('status')).policy.changed, true)
-  assert.deepEqual((await f.ai('status', { scope: project })).policy.enabled, ['embedding'])
+  assert.equal((await f.ai('status', { scope: project })).policy.changed, true)
   await change({ reset: true })
   assert.deepEqual((await f.ai('status')).policy.enabled, [])
   assert.deepEqual((await f.configure(['embedding', 'chat'])).policy.enabled, ['embedding', 'chat'])
+  await f.configure(['embedding'])
+  await change({
+    url: 'https://api.code.umans.ai/v1',
+    model: 'umans-deepseek-v4.1-flash',
+    limit: 10,
+    apiKey: 'demo-chat-key',
+  })
+  assert.deepEqual((await f.ai('status')).policy.enabled, ['embedding'])
   assert.equal(f.calls.length, 0)
 })
 
@@ -1172,7 +1189,10 @@ test('automatic duplicate folding is limited to session context, reversible and 
   assert.equal(f.service.get(samples[0]).body, samples[0].draft.body)
   const [effect] = await derived(f, 'duplicate')
   assert.equal(effect.peer, 'copy')
-  assert.equal((await f.ai('optimizations', { scope: project })).total, 0)
+  assert.equal(
+    (await f.ai('optimizations', { scope: project })).items.filter((x) => x.kind !== 'score').length,
+    0,
+  )
   await f.ai('undoAuto', { revision: 1, id: effect.id })
   assert.equal(ctxRows(f).length, 2)
   await assert.rejects(f.ai('undoAuto', { revision: 1, id: effect.id }), { code: 'conflict' })
@@ -1381,7 +1401,7 @@ test('automatic generation cannot commit stale output or send it for verificatio
     if (action === 'edit')
       await f.service.update({ ...samples[0], draft: { title: '新记录', body: '内容已变更。' } })
     if (action === 'revoke') await f.configure([])
-    if (action === 'pause') await f.ai('pause', { revision: 1, paused: true })
+    if (action === 'pause') await f.ai('pause', { revision: 1, paused: true, siteWide: true })
     resume.resolve()
     await running
     assert.equal((await derived(f, 'summary')).length, 0)
@@ -1446,8 +1466,13 @@ test('verbatim extraction and verification never borrow a peer outside the scope
   await f.service.create(automaticRecord('new', '发布前确认。'))
   await f.drain()
   const chats = f.calls.filter((c) => c.params.messages)
-  assert.equal(chats.length, 1)
-  assert.doesNotMatch(JSON.stringify(chats), /旧配置|另一个项目/)
+  assert.equal(chats.length, 2)
+  assert.doesNotMatch(JSON.stringify(chats), /旧配置/)
+  const globalChat = chats.find((c) => JSON.stringify(c.params.messages).includes('发布前确认'))
+  const projectChat = chats.find((c) => JSON.stringify(c.params.messages).includes('另一个项目'))
+  assert.ok(globalChat && projectChat)
+  assert.doesNotMatch(JSON.stringify(globalChat), /另一个项目/)
+  assert.doesNotMatch(JSON.stringify(projectChat), /发布前确认/)
   assert.equal((await derived(f, 'summary'))[0].source, 'new')
 })
 
@@ -1943,9 +1968,9 @@ test('backfill estimate counts the same jobs as the queue, respects scope and se
   assert.equal(status.proof, prev.proof)
   assert.equal(f.calls.length, 1)
   const history = status.backfillEstimate
-  assert.equal(history.eligible, 4)
-  assert.equal(history.embedding, 3)
-  assert.equal(history.chat, 2)
+  assert.equal(history.eligible, 5)
+  assert.equal(history.embedding, 4)
+  assert.equal(history.chat, 3)
   assert.ok(history.embeddingInput >= 1900)
   assert.doesNotMatch(
     JSON.stringify(status),
@@ -1953,8 +1978,8 @@ test('backfill estimate counts the same jobs as the queue, respects scope and se
   )
   const forecast = estimateUsage(roles, { history, searches: 30 })
   assert.equal(forecast.rerank.calls, 0)
-  assert.equal(forecast.decision.calls, 6)
-  assert.equal(forecast.chat.calls, 2)
+  assert.equal(forecast.decision.calls, 8)
+  assert.equal(forecast.chat.calls, 3)
   const after = await f.configure(roles, true)
   assert.equal(after.queue.pending, history.eligible + history.embedding + history.chat)
   await f.drain()
@@ -2150,14 +2175,1346 @@ test('quota increase resumes deferred indexing and verification without overridi
     if (role === 'embedding') await f.service.create(samples[1])
     await f.drain()
     assert.equal((await f.ai('status')).queue.retrying, 1)
-    await f.ai('pause', { paused: true, revision: 1 })
+    await f.ai('pause', { paused: true, revision: 1, siteWide: true })
     await setLimit(2)
     assert.equal(await f.service.ai.tick(), false)
-    await f.ai('pause', { paused: false, revision: 1 })
+    await f.ai('pause', { paused: false, revision: 1, siteWide: true })
     await f.drain()
     const status = await f.ai('status')
     assert.equal(status.queue.pending, 0)
     assert.equal(status.usage.find((u) => u.role === role).calls, 2)
     assert.equal(status.policy.revision, 1)
   }
+})
+
+test('cloud mode and daily quota are site-wide across global, project and bot scopes', async (t) => {
+  const f = fixture(t)
+  const bot = { layer: 'bot', botId: 'bot-a', botName: 'Helper' }
+  const freshProject = { layer: 'project', projectKey: 'brand-new', projectName: 'Brand New' }
+  const { models, connectionRevision } = await f.ai('status')
+  const emb = models.find((m) => m.role === 'embedding')
+  await f.ai('connection', {
+    role: 'embedding',
+    model: emb.model,
+    url: emb.url,
+    limit: 2,
+    connectionRevision,
+  })
+  // Default basic mode everywhere.
+  assert.deepEqual((await f.ai('status', { scope })).policy.enabled, [])
+  assert.deepEqual((await f.ai('status', { scope: project })).policy.enabled, [])
+  assert.deepEqual((await f.ai('status', { scope: bot })).policy.enabled, [])
+  // Switch site to cloud mode once -> applies to every scope including future ones.
+  await f.configure(['embedding'])
+  assert.deepEqual((await f.ai('status', { scope: project })).policy.enabled, ['embedding'])
+  assert.deepEqual((await f.ai('status', { scope: bot })).policy.enabled, ['embedding'])
+  assert.deepEqual((await f.ai('status', { scope: freshProject })).policy.enabled, ['embedding'])
+  // Site-wide daily limit (2) is shared across scopes.
+  await f.service.create(samples[0])
+  await f.service.create({ ...samples[0], scope: project })
+  await f.service.create({ ...samples[0], scope: bot })
+  await f.drain()
+  const mid = await f.ai('status')
+  assert.equal(mid.counts.indexed, 2)
+  assert.equal(mid.queue.retrying, 1)
+  assert.equal(mid.usage.find((u) => u.role === 'embedding').calls, 2)
+  // Switching back to basic from another scope turns off cloud site-wide.
+  await f.ai('configure', { scope: project, revision: mid.policy.revision, roles: [], siteWide: true })
+  assert.deepEqual((await f.ai('status', { scope })).policy.enabled, [])
+  assert.deepEqual((await f.ai('status', { scope: bot })).policy.enabled, [])
+  assert.equal(f.service.getStatus().embeddingEnabled, false)
+})
+
+test('one-click backfillVectors indexes old memories across all scopes without touching other roles', async (t) => {
+  const f = fixture(t)
+  const bot = { layer: 'bot', botId: 'bot-b', botName: 'Ops' }
+  // Pre-existing cached vector that loses its grant when switching back to basic.
+  await f.configure(['embedding'])
+  await f.service.create({ ...samples[0], id: 'cached' })
+  await f.drain()
+  await f.configure([])
+  // Add historical memories across global, project and bot, plus protected and sensitive rows.
+  await f.service.create({ ...samples[1], id: 'old-global' })
+  await f.service.create({ ...samples[0], scope: project, id: 'old-proj' })
+  await f.service.create({ ...samples[1], scope: bot, id: 'old-bot' })
+  await f.service.create({
+    scope,
+    id: 'old-secret',
+    draft: { title: '密钥记录', body: 'API_KEY=should-stay-local' },
+  })
+  await f.service.create({ ...samples[0], id: 'old-protected' })
+  const guardRef = f.service.manage('info', { scope, id: 'old-protected' }).item.ref
+  f.service.manage('edit', { scope, ref: guardRef, changes: { protected: true } })
+  // Enable full cloud automation WITHOUT historical backfill.
+  await f.configure(roles, false)
+  // Create one new memory so it gets full Embedding + Decision + Chat optimizations.
+  await f.service.create(automaticRecord('new-global', '发布窗口保持周五。'))
+  await f.drain()
+  const beforeCalls = f.calls.length
+  const beforeAuto = (await f.ai('optimizations')).total
+  assert.ok(beforeAuto >= 1)
+  const pre = await f.ai('status', { estimate: true })
+  assert.equal(pre.counts.total, 7)
+  assert.equal(pre.counts.indexed, 1)
+  assert.equal(pre.counts.unindexed, 4) // cached + old-global + old-proj + old-bot
+  assert.equal(pre.counts.unindexedPending, 0)
+  assert.equal(pre.backfillEstimate.unindexed, 4)
+  assert.equal(pre.backfillEstimate.embedding, 3) // excludes cached
+  assert.equal(pre.backfillEstimate.reusable, 1) // cached vector reused
+  // Reject stale proof and missing siteWide intent.
+  await assert.rejects(
+    f.ai('backfillVectors', { revision: pre.policy.revision, proof: pre.proof }),
+    { code: 'conflict' },
+  )
+  await assert.rejects(
+    f.ai('backfillVectors', { revision: pre.policy.revision, proof: 'stale-proof', siteWide: true }),
+    { code: 'conflict' },
+  )
+  // Trigger one-click vector backfill.
+  const res = await f.ai('backfillVectors', {
+    revision: pre.policy.revision,
+    proof: pre.proof,
+    siteWide: true,
+  })
+  assert.deepEqual(res, { ok: true, granted: 4, queued: 3, reused: 1, alreadyPending: 0 })
+  await f.drain()
+  // Only 3 Embedding calls were made; zero extra Decision or Chat calls.
+  const added = f.calls.slice(beforeCalls)
+  assert.equal(added.length, 3)
+  assert.ok(added.every((c) => c.params.input !== undefined))
+  assert.doesNotMatch(JSON.stringify(added), /should-stay-local/)
+  // Existing automatic optimizations and grants remain untouched; old rows only got Embedding grant.
+  assert.equal((await f.ai('optimizations')).total, beforeAuto)
+  const oldProjRow = f.db.getRow('project:' + project.projectKey, 'old-proj')
+  assert.equal(f.service.ai.allowed(oldProjRow, 'embedding'), true)
+  assert.equal(f.service.ai.allowed(oldProjRow, 'decision'), false)
+  assert.equal(f.service.ai.allowed(oldProjRow, 'chat'), false)
+  const post = await f.ai('status')
+  assert.equal(post.counts.indexed, 5)
+  assert.equal(post.counts.unindexed, 0)
+  assert.equal(f.service.getStatus().embeddedCount, 5)
+})
+
+test('legacy per-scope ai_policy requires fresh site-wide consent, preserves pauses and merges usage', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'khm-site-migrate-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path1 = join(dir, 'legacy-mixed.db')
+  const a = fixture(t, { path: path1 })
+  await a.configure(['embedding'])
+  const sig = a.db.db.prepare("SELECT signature FROM ai_policy WHERE scope_key='*'").get().signature
+  await a.service.create(samples[0])
+  await a.drain()
+  // Simulate a 0.2.2 DB: global paused with a pending job, project Basic, plus per-scope usage.
+  a.db.db.exec(`
+    DELETE FROM ai_policy;
+    INSERT INTO ai_policy(scope_key,revision,roles,signature,paused)
+      VALUES('global',2,'["embedding"]','${sig}',1),
+            ('project:review',1,'[]','',0);
+    INSERT INTO ai_jobs(pk,kind,version,revision,run_at)
+      SELECT pk,'embedding',version,2,0 FROM memories WHERE scope_key='global';
+    DELETE FROM ai_usage;
+    INSERT INTO ai_usage(day,scope_key,role,calls,failed,input,output,ms)
+      VALUES('2026-12-18','global','embedding',3,0,60,0,100),
+            ('2026-12-18','project:review','embedding',2,1,40,0,80);
+  `)
+  a.close()
+  const b = fixture(t, { path: path1 })
+  const st = await b.ai('status')
+  assert.deepEqual(st.policy.selected, ['embedding'])
+  assert.equal(st.policy.changed, true)
+  assert.equal(st.policy.paused, true)
+  assert.deepEqual(st.policy.enabled, [])
+  assert.equal(b.service.getStatus().embeddingState, 'needs_consent')
+  assert.equal(b.service.getStatus().embeddingEnabled, true)
+  assert.ok(!b.db.scopeKeys().includes('*'))
+  // Zero outbound calls on tick, search, or new writes in Basic project and new bot until re-confirmed.
+  assert.equal(await b.service.ai.tick(), false)
+  assert.equal((await b.service.list({ scope, query: '发布' })).mode, 'keyword')
+  await b.service.create({ ...samples[1], scope: project, id: 'basic-proj-write' })
+  await b.service.create({
+    scope: { layer: 'bot', botId: 'new-bot' },
+    id: 'new-bot-write',
+    draft: { title: '机器人规则', body: '待确认前不可外发。' },
+  })
+  await b.drain()
+  assert.equal(b.calls.length, 0)
+  const mergedUsage = b.db.db
+    .prepare("SELECT calls,failed,input FROM ai_usage WHERE day='2026-12-18' AND scope_key='*' AND role='embedding'")
+    .get()
+  assert.deepEqual({ ...mergedUsage }, { calls: 5, failed: 1, input: 100 })
+  b.close()
+
+  // Mixed pause across two active scopes preserves paused conservatively.
+  const path2 = join(dir, 'mixed-pause.db')
+  const c = fixture(t, { path: path2 })
+  c.db.db.exec(`
+    DELETE FROM ai_policy;
+    INSERT INTO ai_policy(scope_key,revision,roles,signature,paused)
+      VALUES('global',1,'["chat","embedding"]','${sig}',1),
+            ('project:review',2,'["embedding","decision"]','other-sig',0);
+  `)
+  c.close()
+  const d = fixture(t, { path: path2 })
+  const st2 = await d.ai('status')
+  assert.deepEqual(st2.policy.selected, ['embedding', 'decision', 'chat'])
+  assert.equal(st2.policy.changed, true)
+  assert.equal(st2.policy.paused, true)
+  assert.deepEqual(st2.policy.enabled, [])
+  assert.ok(!d.db.scopeKeys().includes('*'))
+  d.close()
+})
+
+test('legacy 0.2.2 site mutations without siteWide flag are rejected, and proof tracks clear/pause state', async (t) => {
+  const f = fixture(t)
+  await f.configure(['embedding'])
+  await f.service.create(samples[0])
+  await f.drain()
+  await f.configure([])
+  // Simulate 0.2.2 dashboard sending valid fresh proof/revision WITHOUT siteWide:true.
+  const freshBasic = await f.ai('status')
+  for (const [action, payload] of [
+    ['configure', { revision: freshBasic.policy.revision, proof: freshBasic.proof, roles: ['embedding'], backfill: true }],
+    ['clearVectors', { revision: freshBasic.policy.revision }],
+  ]) {
+    await assert.rejects(f.ai(action, payload), { code: 'conflict' })
+  }
+  // P1 TOCTOU #1: clearing cached vectors invalidates prior Basic proof.
+  const estBeforeClear = await f.ai('status', { estimate: true })
+  assert.equal(estBeforeClear.backfillEstimate.embedding, 0)
+  await f.ai('clearVectors', { revision: estBeforeClear.policy.revision, siteWide: true })
+  await assert.rejects(
+    f.ai('configure', {
+      revision: estBeforeClear.policy.revision,
+      proof: estBeforeClear.proof,
+      roles: ['embedding'],
+      backfill: true,
+      siteWide: true,
+    }),
+    { code: 'conflict' },
+  )
+  // Re-enable Cloud, create an unindexed old row, then test pause TOCTOU & NULL-safe pending counts.
+  await f.configure(['embedding'], false)
+  const freshCloud = await f.ai('status')
+  await assert.rejects(
+    f.ai('pause', { revision: freshCloud.policy.revision, paused: true }),
+    { code: 'conflict' },
+  )
+  await assert.rejects(f.ai('retry', { revision: freshCloud.policy.revision }), { code: 'conflict' })
+  await f.ai('pause', { revision: freshCloud.policy.revision, paused: true, siteWide: true })
+  await f.service.create(samples[1])
+  // Granted row with NULL embedding_model and active pending job MUST appear in unindexed + unindexedPending.
+  const pendingState = await f.ai('status', { estimate: true })
+  assert.equal(pendingState.counts.unindexed, 2)
+  assert.equal(pendingState.counts.unindexedPending, 1)
+  assert.equal(pendingState.counts.unindexedWaiting, 1)
+  assert.equal(pendingState.backfillEstimate.pending, 1)
+  assert.equal(pendingState.backfillEstimate.waiting, 1)
+  // P1 TOCTOU #2: resuming queue invalidates paused backfillVectors proof.
+  await f.ai('pause', { revision: pendingState.policy.revision, paused: false, siteWide: true })
+  await assert.rejects(
+    f.ai('backfillVectors', {
+      revision: pendingState.policy.revision,
+      proof: pendingState.proof,
+      siteWide: true,
+    }),
+    { code: 'conflict' },
+  )
+  // Role order invariance for authorization signature.
+  assert.equal(
+    f.service.ai.authorization(['chat', 'embedding']),
+    f.service.ai.authorization(['embedding', 'chat']),
+  )
+})
+
+test('backfill rejects cached vectors whose dimensions do not match active model', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'khm-dims-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'dims.db')
+  const f = fixture(t, { path })
+  await f.configure(['embedding'])
+  await f.service.create(samples[0])
+  await f.drain()
+  // Corrupt the stored vector to a mismatched dimension (4 floats instead of mock's 3) on a second record.
+  await f.service.create(samples[1])
+  await f.drain()
+  const badBuf = Buffer.alloc(16)
+  f.db.db
+    .prepare('UPDATE memories SET embedding=? WHERE id=?')
+    .run(badBuf, samples[1].id)
+  const st = await f.ai('status', { estimate: true })
+  assert.equal(st.counts.indexed, 1)
+  assert.equal(st.counts.unindexed, 1)
+  assert.equal(st.backfillEstimate.waitingEmbedding, 1)
+  assert.equal(st.backfillEstimate.reusable, 0)
+  const res = await f.ai('backfillVectors', {
+    revision: st.policy.revision,
+    proof: st.proof,
+    siteWide: true,
+  })
+  assert.equal(res.queued, 1)
+  assert.equal(res.reused, 0)
+  await f.drain()
+  assert.equal((await f.ai('status')).counts.indexed, 2)
+  assert.equal((await f.ai('status')).counts.unindexed, 0)
+
+  // Search preflight must NOT call Embedding API if every cached vector is dimension-incompatible.
+  f.db.db.prepare('UPDATE memories SET embedding=?').run(Buffer.alloc(16))
+  const callsBeforeSearch = f.calls.length
+  const searchRes = await f.service.list({ scope, query: '发布' })
+  assert.equal(searchRes.mode, 'keyword')
+  assert.equal(searchRes.fallback, 'unindexed')
+  assert.equal(f.calls.length, callsBeforeSearch)
+})
+
+test('proof invalidates on dimension change or new terminal embedding failure, but survives normal indexing', async (t) => {
+  // Case 1: dimension change after probe invalidates zero-call backfill confirmation.
+  let dims = 3
+  const f = fixture(t, {
+    provider: async (url, init) => {
+      if (url.endsWith('/embeddings')) {
+        return Response.json({
+          data: [{ embedding: Array.from({ length: dims }, (_, i) => i + 1) }],
+          usage: { prompt_tokens: 10 },
+        })
+      }
+      return mockModels(url, init)
+    },
+  })
+  await f.configure(['embedding'])
+  await f.service.create(samples[0])
+  await f.drain()
+  await f.configure([])
+  // Simulate restart with no active dimensions yet, then probe establishes 4-D.
+  f.service.ai.pool.dimensions = null
+  const est = await f.ai('status', { estimate: true })
+  assert.equal(est.backfillEstimate.embedding, 0)
+  dims = 4
+  await f.ai('probe', { role: 'embedding', connectionRevision: est.connectionRevision })
+  assert.equal(f.service.ai.pool.dimensions, 4)
+  await assert.rejects(
+    f.ai('configure', {
+      revision: est.policy.revision,
+      proof: est.proof,
+      roles: ['embedding'],
+      backfill: true,
+      siteWide: true,
+    }),
+    { code: 'conflict' },
+  )
+
+  // Case 2: normal indexing completion keeps proof valid; terminal failure invalidates proof.
+  const f2 = fixture(t)
+  await f2.configure(['embedding'])
+  await f2.service.create(samples[0])
+  await f2.drain()
+  // Create a second record whose job completes normally while confirmation is open.
+  await f2.service.create(samples[1])
+  const beforeNormal = await f2.ai('status')
+  await f2.drain()
+  const afterNormal = await f2.ai('status')
+  assert.equal(afterNormal.proof, beforeNormal.proof)
+  // Now simulate a pending job hitting terminal failure (run_at = NULL) while confirmation is open.
+  await f2.service.create({ ...samples[0], id: 'will-fail' })
+  const beforeFail = await f2.ai('status')
+  f2.db.db.prepare("UPDATE ai_jobs SET run_at=NULL,issue='failed' WHERE kind='embedding'").run()
+  await assert.rejects(
+    f2.ai('backfillVectors', {
+      revision: beforeFail.policy.revision,
+      proof: beforeFail.proof,
+      siteWide: true,
+    }),
+    { code: 'conflict' },
+  )
+})
+
+test('dashboard keeps stored automatic history during re-consent, orders poll vs pagination, and disables draft until sources load', async (t) => {
+  const { dashboard } = await import('../web/intelligence.js')
+  const makeNode = (tag = 'div', text = '') => {
+    const n = {
+      tag,
+      textContent: text,
+      className: '',
+      dataset: {},
+      children: [],
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      selectedIndex: 0,
+      setAttribute() {},
+      prepend(child) {
+        this.children.unshift(child)
+      },
+      append(...items) {
+        this.children.push(...items)
+      },
+      add(opt) {
+        this.children.push(opt)
+      },
+      replaceChildren() {
+        this.children = []
+      },
+      querySelector() {
+        return null
+      },
+      querySelectorAll() {
+        return []
+      },
+      remove() {
+        this.isConnected = false
+      },
+    }
+    return n
+  }
+  const origDoc = globalThis.document
+  const origOption = globalThis.Option
+  globalThis.document = { createElementNS: () => makeNode('svg') }
+  globalThis.Option = function Option(text, value) {
+    return { text, value }
+  }
+  t.after(() => {
+    if (origDoc) globalThis.document = origDoc
+    else delete globalThis.document
+    if (origOption) globalThis.Option = origOption
+    else delete globalThis.Option
+  })
+
+  // 1. Stored automatic optimization stays visible via hasScopedHistory during re-consent
+  const f = fixture(t)
+  await f.configure(roles)
+  await f.service.create(samples[0])
+  await f.drain()
+  // Trigger needs_consent by changing policy signature
+  f.db.db.prepare("UPDATE ai_policy SET signature='changed' WHERE scope_key='*'").run()
+  const st = await f.ai('status')
+  assert.equal(st.policy.changed, true)
+  assert.ok(st.totalAutomatic >= 1)
+  assert.equal(st.hasScopedHistory, true)
+
+  const seenCalls = []
+  let scopeSelectCreated = false
+  await dashboard({
+    root: makeNode('root'),
+    key: 'global',
+    scopes: ['global', 'project:other'],
+    scopeLabel: (k) => k,
+    selectScope: () => {},
+    tr: (cn) => cn,
+    tab: 'usage',
+    date: () => 'now',
+    group: (p, cls) => {
+      const n = makeNode('div')
+      n.className = cls || ''
+      p.append(n)
+      return n
+    },
+    button: (p, label, fn) => {
+      const b = makeNode('button', label)
+      b.onclick = fn
+      p.append(b)
+      return b
+    },
+    input: (p) => {
+      const i = makeNode('input')
+      p.append(i)
+      return i
+    },
+    add: (p, tag, text) => {
+      const n = makeNode(tag, text)
+      if (tag === 'select') scopeSelectCreated = true
+      p.append(n)
+      return n
+    },
+    run: (fn) => fn(),
+    refresh: async () => {},
+    ask: () => {},
+    ignore: async () => {},
+    call: async (action, params) => {
+      seenCalls.push(action)
+      return f.ai(action, params)
+    },
+  })
+  assert.equal(scopeSelectCreated, true)
+  assert.ok(seenCalls.includes('optimizations'))
+
+  // 2. Late background poll cannot overwrite manual Next pagination, and Draft button is disabled while sources load
+  const timers = []
+  t.mock.method(globalThis, 'setTimeout', (cb) => {
+    timers.push(cb)
+    return timers.length
+  })
+  t.mock.method(globalThis, 'clearTimeout', () => {})
+
+  const sourcesGate = Promise.withResolvers()
+  const pollOptGate = Promise.withResolvers()
+  const buttons = new Map()
+  const labels = []
+  const baseStatus = {
+    ...(await f.ai('status')),
+    policy: { revision: 1, selected: ['embedding', 'chat'], enabled: ['embedding', 'chat'], changed: false, paused: false },
+    queue: { pending: 1, failed: 0, retrying: 0 },
+  }
+  const makePageItems = (offset) => ({
+    total: 15,
+    items: [
+      {
+        id: offset + 1,
+        kind: 'score',
+        at: 1000,
+        source: 'id-' + offset,
+        peer: 'id-' + offset,
+        title: 'item-offset-' + offset,
+        detail: { rule: 50, value: 60, confidence: 0.9 },
+      },
+    ],
+  })
+
+  const dashPromise = dashboard({
+    root: makeNode('root'),
+    key: 'global',
+    tr: (cn) => cn,
+    tab: 'usage',
+    date: () => 'now',
+    group: (p, cls) => {
+      const n = makeNode('div')
+      n.className = cls || ''
+      p.append(n)
+      return n
+    },
+    button: (p, label, fn) => {
+      const b = makeNode('button', label)
+      b.onclick = fn
+      buttons.set(label, b)
+      p.append(b)
+      return b
+    },
+    input: (p) => {
+      const i = makeNode('input')
+      p.append(i)
+      return i
+    },
+    add: (p, tag, text) => {
+      const n = makeNode(tag, text)
+      if (tag === 'b') labels.push(n)
+      p.append(n)
+      return n
+    },
+    run: (fn) => fn(),
+    refresh: async () => {},
+    ask: () => {},
+    ignore: async () => {},
+    call: async (action, params = {}) => {
+      if (action === 'status') return baseStatus
+      if (action === 'optimizations') return makePageItems(params.offset || 0)
+      if (action === 'sources') return sourcesGate.promise
+      return { items: [], total: 0 }
+    },
+    poll: async (action, params = {}) => {
+      if (action === 'status') return { ...baseStatus, queue: { pending: 0, failed: 0, retrying: 0 } }
+      if (action === 'optimizations') return pollOptGate.promise
+      return { items: [], total: 0 }
+    },
+  })
+
+  // Flush microtasks so dashboard starts sources + page 0 load
+  await new Promise((r) => setImmediate(r))
+  // Draft button MUST be disabled before sources load completes
+  assert.equal(buttons.get('生成摘要').disabled, true)
+
+  // Start background poll (page 0) which will stall on pollOptGate
+  assert.equal(timers.length, 1)
+  const pollRun = timers.shift()()
+  await new Promise((r) => setImmediate(r))
+
+  // User clicks Next (offset 10) while background poll is in flight
+  await buttons.get('下一页').onclick()
+  assert.ok(labels.some((n) => n.textContent === 'item-offset-10'))
+  const countBeforeLatePoll = labels.filter((n) => n.textContent === 'item-offset-0').length
+
+  // Now the stale background poll resolves for page 0 -> MUST be ignored!
+  pollOptGate.resolve(makePageItems(0))
+  await pollRun
+  const countAfterLatePoll = labels.filter((n) => n.textContent === 'item-offset-0').length
+  assert.equal(countAfterLatePoll, countBeforeLatePoll)
+
+  // Now resolve sources with 2 distinct items -> Draft button enables!
+  sourcesGate.resolve({
+    items: [
+      { title: 'A', ref: { id: 'a', pk: 1 }, excerpt: 'ea' },
+      { title: 'B', ref: { id: 'b', pk: 2 }, excerpt: 'eb' },
+    ],
+  })
+  await dashPromise
+  assert.equal(buttons.get('生成摘要').disabled, false)
+})
+
+test('blockedText avoids design-token prose false positives while strictly blocking credentials and staying linear', async (t) => {
+  for (const allowed of [
+    'Kettu 主题格式：{ token: 颜色}, 支持自定义配色',
+    'config:\n  token: 颜色\n  other: value',
+    'token: 「颜色」',
+    '"token": "主题颜色"',
+    '{"token": "颜色＂"}',
+    '"token": {}',
+    'token: []',
+    'token: ["颜色", "背景"]',
+    'token: ""',
+    "token: ''",
+    'token: "   "',
+    '{\n  token: 颜色,\n  other: value\n}',
+    '{\n  token: 颜色\n}',
+    "token: '中文''颜色'",
+    'token: テーマ色',
+    'token: 𠀀',
+    'config:\r\n  token: 颜色\r\n  other: value',
+    '参考 "token": "主题颜色" (CSS var)',
+    '{"token":"主题颜色","other":"value"}',
+    '{"token": ["颜色", "背景"], "other": 1}',
+  ]) {
+    assert.equal(blockedText(allowed), false, `expected allowed: ${allowed}`)
+  }
+
+  for (const blocked of [
+    'token: abc123',
+    'token="tok-secret-1"',
+    "token: 'eyJhbGciOiJIUzI1NiJ9'",
+    'token=s3cr3t',
+    'token:\n  testValue123',
+    'token:\n\n  testValue123',
+    'token:\n  # comment\n  testValue123',
+    'token:\n# comment\n  testValue123',
+    'token:\n# 配置说明\n  testValue123',
+    'token:\n  # 配置说明\n  testValue123',
+    'token: # 配置说明\n  testValue123',
+    'token: 配置说明\n  testValue123',
+    'token: 配置说明\n\n  testValue123',
+    'config:\n  token: 配置说明\n    testValue123',
+    'token: 颜色} testValue123',
+    'note: 颜色 {\rtoken: 颜色} testValue123',
+    'note: 颜色 {\u0085token: 颜色} testValue123',
+    'note: 颜色 {\u2028token: 颜色} testValue123',
+    'note: 颜色 {\u2029token: 颜色} testValue123',
+    'note: 颜色 {\vtoken: 颜色} testValue123',
+    'note: 颜色 {\ftoken: 颜色} testValue123',
+    'note: { token\n: 颜色} testValue123',
+    'note: { token\r: 颜色} testValue123',
+    'note: { token\u2028: 颜色} testValue123',
+    'token\u001c: testValue123',
+    'token\u001d: testValue123',
+    'token\u001e: testValue123',
+    'token\u0085: testValue123',
+    '? token\u0085: testValue123',
+    'token\u000b: testValue123',
+    'token\u000c: testValue123',
+    'token\u2028: testValue123',
+    'token\u2029: testValue123',
+    'api_key\u001c: testValue123',
+    'api_key\u001d: testValue123',
+    'api_key\u001e: testValue123',
+    'api_key\u0085: testValue123',
+    '? api_key\u0085: testValue123',
+    'api_key\u000b: testValue123',
+    'api_key\u000c: testValue123',
+    'api_key\u2028: testValue123',
+    'api_key\u2029: testValue123',
+    'token:\u0085  testValue123',
+    'token:\u2028  testValue123',
+    'token:\u2029  testValue123',
+    'token: 颜色\r  testValue123',
+    'token: 颜色\u2028other:\u2028testValue123',
+    'token: 颜色\nother:\u2028testValue123',
+    'token: "颜色\\\u200b"',
+    'token: ["颜色\\\u200b"]',
+    'token: "颜色\\\u034f"',
+    'token: ["颜色\\\ufe0f"]',
+    'token: "颜色\\\n颜色"',
+    'token: ["颜色\\\n颜色"]',
+    'token: "颜色\\\r\n颜色"',
+    'token: "颜色\\\u2028颜色"',
+    'token: ["颜色\\\u2028颜色"]',
+    'token=""testValue123',
+    'token="颜色"testValue123',
+    'token="颜色"\'testValue123\'',
+    'token=""-testValue123',
+    'token=""_testValue123',
+    'token=[].testValue123',
+    'token="颜色"/testValue123',
+    'token="",testValue123',
+    'token=""}testValue123',
+    'token: "",testValue123',
+    'token: ""}testValue123',
+    'token=[]testValue123',
+    'token=[];testValue123',
+    'token=[])testValue123',
+    'token={} testValue123',
+    'token=[]\ttestValue123',
+    '{ token=}testValue123; }',
+    '{ token=颜色}testValue123; }',
+    'token: []testValue123',
+    'token: {}testValue123',
+    'token: 颜色]\n  testValue123',
+    '{"token": "颜色＂testValue123"}',
+    'ｔｏｋｅｎ＂：＂ａｂｃ１２３＂',
+    'token:\n  >\n    testValue123',
+    'token:\n>\n  testValue123',
+    'token:\n- testValue123',
+    'token:\n- 第一条配色规范\n- testValue123',
+    'token:\n# 配置说明\n- testValue123',
+    'token:\n- 颜色\n-\n  testValue123',
+    'token: [颜色, # 配置说明 ]\n  testValue123\n]',
+    '{\n  token: 颜色\n  testValue123\n}',
+    '{\n  "token": 颜色\n  testValue123\n}',
+    "{\n  'token': 颜色\n  testValue123\n}",
+    'note: 颜色 [\ntoken: 颜色, testValue123',
+    'token\ufe55testValue123',
+    'token\ufe66testValue123',
+    JSON.stringify({ token: '颜色＼"testValue123' }),
+    '"token": {',
+    "token: '中文''testValue123'",
+    "token: '中文\\'testValue123'",
+    "token: '中文\\''testValue123'",
+    "token: ['中文\\''testValue123']",
+    '{\n  token: 颜色\n  标识： testValue123\n}',
+    '{\n  token: 颜色\n  标识:\u3000testValue123\n}',
+    '{\n  token: 颜色\n  标识:\u200b testValue123\n}',
+    'token: \u200b"颜色" testValue123',
+    'token: \u200b[]testValue123',
+    'token: \u200b"颜色"\n  testValue123',
+    'token: 中文 testValue123',
+    'token: 中文, testValue123',
+    'token: 中文) testValue123',
+    'token: 中文。testValue123',
+    '{"token":\n "testValue123"}',
+    '{"token"\n: "testValue123"}',
+    '{"token":\n\n "testValue123"}',
+    'token: "  testValue123  "',
+    `token: "${' '.repeat(1000)}testValue123"`,
+    'token: "unclosed-secret',
+    'token: 中文testValue123',
+    'token: "颜色\\"testValue123"',
+    'token: ["颜色", "testValue123"]',
+    '"token": [\n  "颜色",\n  "testValue123"\n]',
+    'token: ["颜色 ]", "testValue123"]',
+    '"token": { "value": "testValue123" }',
+    'token: |\n  testValue123',
+    'my_token: abc123',
+    'api_key=中文测试',
+    'api_token: 中文测试',
+    'API_KEY=should-stay-local',
+    'secret: 中文测试',
+    'secret_key: 中文测试',
+    'password: 中文测试',
+    'passwd: 中文测试',
+    '密码：我的密码',
+    '密钥：我的密钥',
+    '令牌：我的令牌',
+    'access_token: 中文测试',
+    'refresh_token: 中文测试',
+    'auth_token: 中文测试',
+    'session_token: 中文测试',
+    'csrf_token: 中文测试',
+    'oauth_token: 中文测试',
+    'bot_token: 中文测试',
+    'client_token: 中文测试',
+    'private_token: 中文测试',
+    'signing_token: 中文测试',
+    'service_token: 中文测试',
+    'personal_token: 中文测试',
+    'authorization: 中文测试',
+    'cookie: 中文测试',
+    'Bearer abc123',
+    'sk-abcdefghijk123',
+    'ghp_abcdefghijk123',
+    '-----BEGIN PRIVATE KEY-----',
+    '0123456789abcdef0123456789abcdef0123456789abcdef',
+    'https://user:pass@example.com/db',
+    'https://user:p:a:s@example.com/db',
+    `https://user:${'p'.repeat(300)}@example.com/db`,
+    'ｔｏｋｅｎ：ａｂｃ１２３',
+    'to\u200bken: abc123',
+    'to\u034fken: abc123',
+    'to\u3164ken: abc123',
+    'to\ufe0fken: abc123',
+  ]) {
+    assert.equal(blockedText(blocked), true, `expected blocked: ${blocked}`)
+  }
+
+  // Linear-time guards: colon-heavy URLs, repeated safe tokens, and long internal whitespace lines.
+  const start = performance.now()
+  assert.equal(blockedText('https://' + 'a:'.repeat(30000)), false)
+  assert.equal(blockedText('a://b:'.repeat(15000)), false)
+  assert.equal(blockedText('{token: 颜色}'.repeat(5000)), false)
+  assert.equal(blockedText('token: 颜色\nother: value\n'.repeat(2500)), false)
+  assert.equal(blockedText('token: 颜色\n颜色' + ' '.repeat(30000) + '颜色'), false)
+  assert.equal(blockedText('token: 颜色\na' + ' '.repeat(30000) + 'x'), true)
+  assert.equal(blockedText('token: 颜色\na' + ' '.repeat(30000) + ': x'), false)
+  assert.ok(performance.now() - start < 250)
+
+  // End-to-end check: multiline/padded/mixed/array/YAML credential values never reach model providers.
+  const f = fixture(t)
+  await f.configure(['embedding'])
+  const sneaky = [
+    '{"token":\n "testValue123"}',
+    '{"token"\n: "testValue123"}',
+    'token:\n  testValue123',
+    'token:\n\n  testValue123',
+    'token:\n  # comment\n  testValue123',
+    'token:\n# comment\n  testValue123',
+    'token:\n# 配置说明\n  testValue123',
+    'token:\n  # 配置说明\n  testValue123',
+    'token: # 配置说明\n  testValue123',
+    'token: 配置说明\n  testValue123',
+    'token: 颜色} testValue123',
+    'note: 颜色 {\rtoken: 颜色} testValue123',
+    'note: 颜色 {\u0085token: 颜色} testValue123',
+    'note: 颜色 {\u2028token: 颜色} testValue123',
+    'note: 颜色 {\u2029token: 颜色} testValue123',
+    'note: 颜色 {\vtoken: 颜色} testValue123',
+    'note: 颜色 {\ftoken: 颜色} testValue123',
+    'note: { token\n: 颜色} testValue123',
+    'note: { token\r: 颜色} testValue123',
+    'note: { token\u2028: 颜色} testValue123',
+    'token\u001c: testValue123',
+    'token\u001d: testValue123',
+    'token\u001e: testValue123',
+    'token\u0085: testValue123',
+    '? token\u0085: testValue123',
+    'api_key\u001c: testValue123',
+    'api_key\u001d: testValue123',
+    'api_key\u001e: testValue123',
+    'api_key\u0085: testValue123',
+    '? api_key\u0085: testValue123',
+    'token: 颜色\u2028other:\u2028testValue123',
+    'token: 颜色\nother:\u2028testValue123',
+    'token: "颜色\\\u200b"',
+    'token: ["颜色\\\u200b"]',
+    'token: "颜色\\\n颜色"',
+    'token: ["颜色\\\n颜色"]',
+    'token=""testValue123',
+    'token="颜色"testValue123',
+    'token=""-testValue123',
+    'token=""_testValue123',
+    'token=[].testValue123',
+    'token="颜色"/testValue123',
+    'token="",testValue123',
+    'token=""}testValue123',
+    'token: "",testValue123',
+    'token: ""}testValue123',
+    'token=[]testValue123',
+    'token=[];testValue123',
+    'token=[])testValue123',
+    'token={} testValue123',
+    'token=[]\ttestValue123',
+    '{ token=}testValue123; }',
+    '{ token=颜色}testValue123; }',
+    'token: {}testValue123',
+    '{"token": "颜色＂testValue123"}',
+    JSON.stringify({ token: '颜色＼"testValue123' }),
+    'token: [颜色, # 配置说明 ]\n  testValue123\n]',
+    '{\n  token: 颜色\n  testValue123\n}',
+    'token:\n- testValue123',
+    'token:\n# 配置说明\n- testValue123',
+    'token:\n- 颜色\n-\n  testValue123',
+    '{\n  "token": 颜色\n  testValue123\n}',
+    "{\n  'token': 颜色\n  testValue123\n}",
+    'note: 颜色 [\ntoken: 颜色, testValue123',
+    'token\ufe55testValue123',
+    'token\ufe66testValue123',
+    'token:\n  >\n    testValue123',
+    "token: '中文''testValue123'",
+    "token: '中文\\'testValue123'",
+    "token: '中文\\''testValue123'",
+    "token: ['中文\\''testValue123']",
+    '{\n  token: 颜色\n  标识： testValue123\n}',
+    '{\n  token: 颜色\n  标识:\u3000testValue123\n}',
+    '{\n  token: 颜色\n  标识:\u200b testValue123\n}',
+    'token: \u200b"颜色" testValue123',
+    'token: \u200b[]testValue123',
+    'token: \u200b"颜色"\n  testValue123',
+    'token: 中文 testValue123',
+    'token: "  testValue123  "',
+    `token: "${' '.repeat(700)}testValue123"`,
+    '"token": [\n  "颜色",\n  "testValue123"\n]',
+    'token: 中文testValue123',
+    `https://user:${'p'.repeat(300)}@example.com/db`,
+  ]
+  assert.equal(new Set(sneaky).size, sneaky.length)
+  for (const [idx, body] of sneaky.entries()) {
+    await f.service.create({ scope, id: 'sneaky-' + idx, draft: { title: '配置说明', body } })
+  }
+  await f.drain()
+  const pre = await f.ai('status', { estimate: true })
+  assert.equal(pre.counts.indexed, 0)
+  assert.equal(pre.counts.unindexed, 0)
+  assert.equal(pre.counts.sensitive, sneaky.length)
+  assert.equal(pre.backfillEstimate.eligible, 0)
+  assert.equal(f.calls.length, 0)
+  await f.configure(['embedding'], true)
+  await f.drain()
+  assert.equal(f.calls.length, 0)
+  for (const query of sneaky) {
+    assert.equal((await f.service.list({ scope, query })).fallback, 'private')
+  }
+  assert.equal(f.calls.length, 0)
+})
+
+test('status counts, key rotation reconciliation, and dashboard polling keep skipped and backfill snapshots consistent', async (t) => {
+  const f = fixture(t)
+  await f.service.create({
+    scope,
+    id: 'normal-note',
+    draft: { title: '常规记录', body: '每周五统一发版。' },
+  })
+  await f.service.create({
+    scope,
+    id: 'theme-note',
+    draft: { title: 'Kettu 主题格式', body: '主题结构示例：{ token: 颜色}, 导入后生效。' },
+  })
+  await f.service.create({
+    scope,
+    id: 'secret-note',
+    draft: { title: '接口凭据', body: 'API_KEY=must-stay-local' },
+  })
+  await f.service.create({
+    scope,
+    id: 'protected-note',
+    draft: { title: '受保护记录', body: '仅本地保留。' },
+  })
+  const guardRef = f.service.manage('info', { scope, id: 'protected-note' }).item.ref
+  f.service.manage('edit', { scope, ref: guardRef, changes: { protected: true } })
+
+  // Enable cloud embedding with backfill -> theme-note and normal-note index, secret & protected skip.
+  await f.configure(['embedding'], true)
+  await f.drain()
+
+  const st = await f.ai('status', { estimate: true })
+  assert.equal(st.counts.total, 4)
+  assert.equal(st.counts.indexed, 2)
+  assert.equal(st.counts.unindexed, 0)
+  assert.equal(st.counts.protected, 1)
+  assert.equal(st.counts.sensitive, 1)
+  assert.equal(st.counts.skipped, 2)
+  assert.equal(st.backfillEstimate.eligible, 2)
+  assert.equal(st.backfillEstimate.sensitive, 1)
+
+  // manage('info') flags public pattern sensitive skip only while cloud embedding is selected.
+  assert.equal(f.service.manage('info', { scope, id: 'secret-note' }).item.cloudSkipped, 'sensitive')
+  assert.equal(f.service.manage('info', { scope, id: 'theme-note' }).item.cloudSkipped, undefined)
+  assert.equal(f.service.manage('info', { scope, id: 'protected-note' }).item.cloudSkipped, undefined)
+
+  // Key rotation matching an already-indexed record reconciles grants, summaries & counts without per-record oracle.
+  const dir = mkdtempSync(join(tmpdir(), 'khm-rot-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const rotPath = join(dir, 'rot.db')
+  const rot = fixture(t, { path: rotPath })
+  await rot.configure(roles)
+  await rot.service.create(automaticRecord('ordinary', '包含一段标识 rotKeyVal99 的发布规则。'))
+  await rot.service.create({
+    scope,
+    id: 'peer-note',
+    draft: { title: '配套说明', body: '用于对照测试的独立发布说明。' },
+  })
+  await rot.drain()
+  const ordRow = rot.db.getRow('global', 'ordinary')
+  const peerRow = rot.db.getRow('global', 'peer-note')
+  // Seed an active summary, paired summary, a peer review report referencing ordinary, and an undo marker.
+  rot.db.db
+    .prepare("INSERT OR REPLACE INTO ai_auto(pk,peer,kind,detail,at,disabled) VALUES(?,?,'summary',?,100,0)")
+    .run(ordRow.pk, ordRow.pk, JSON.stringify({ summary: '包含 rotKeyVal99 的摘要。' }))
+  rot.db.db
+    .prepare("INSERT OR REPLACE INTO ai_auto(pk,peer,kind,detail,at,disabled) VALUES(?,?,'summary',?,100,0)")
+    .run(peerRow.pk, ordRow.pk, JSON.stringify({ summary: '关联 rotKeyVal99 的配对摘要。' }))
+  rot.db.db
+    .prepare("INSERT OR REPLACE INTO ai_auto(pk,peer,kind,detail,at,disabled) VALUES(?,?,'score','{}',100,1)")
+    .run(ordRow.pk, ordRow.pk)
+  rot.db.db
+    .prepare('INSERT OR REPLACE INTO ai_reports(pk,version,report,at) VALUES(?,?,?,100)')
+    .run(
+      peerRow.pk,
+      peerRow.version,
+      JSON.stringify({
+        importance: { score: 80, label: '高' },
+        time: 'none',
+        pairs: [
+          {
+            ref: { id: ordRow.id, pk: ordRow.pk, version: ordRow.version },
+            relation: 'similar',
+            confidence: 0.9,
+          },
+        ],
+      }),
+    )
+  assert.equal((await rot.ai('status')).counts.indexed, 2)
+  assert.equal(rot.service.getStatus().embeddedCount, 2)
+  const beforeRot = await rot.ai('status')
+  const embModel = beforeRot.models.find((m) => m.role === 'embedding')
+  await rot.ai('connection', {
+    role: 'embedding',
+    connectionRevision: beforeRot.connectionRevision,
+    url: embModel.url,
+    model: embModel.model,
+    limit: embModel.limit,
+    apiKey: 'rotKeyVal99',
+    reuse: false,
+  })
+  const afterRot = await rot.ai('status', { estimate: true })
+  assert.equal(afterRot.counts.total, 2)
+  assert.equal(afterRot.counts.indexed, 1)
+  assert.equal(afterRot.counts.unindexed, 0)
+  assert.equal(afterRot.counts.sensitive, 1)
+  assert.equal(afterRot.counts.skipped, 1)
+  assert.equal(afterRot.backfillEstimate.eligible, 1)
+  assert.equal(afterRot.backfillEstimate.sensitive, 1)
+  assert.equal(rot.service.getStatus().embeddedCount, 1)
+  // Derived summaries involving the newly ineligible source are suppressed, while disabled=1 undo marker survives.
+  const ctxText = JSON.stringify(rot.service.getSessionContext({ scope }))
+  assert.doesNotMatch(ctxText, /包含 rotKeyVal99 的摘要|关联 rotKeyVal99 的配对摘要/)
+  assert.equal(
+    rot.db.db.prepare('SELECT count(*) AS n FROM ai_auto WHERE pk=? AND disabled=1').get(ordRow.pk).n,
+    1,
+  )
+  // Surviving peer review reports must drop newly ineligible peers after key rotation.
+  const revAfterRot = await rot.ai('review', { offset: 0, limit: 20 })
+  const peerReview = revAfterRot.items.find((i) => i.ref.id === 'peer-note')
+  assert.ok(peerReview)
+  assert.equal(peerReview.pairs.length, 0)
+  // Per-record info does NOT act as a configured-secret membership oracle.
+  assert.equal(rot.service.manage('info', { scope, id: 'ordinary' }).item.cloudSkipped, undefined)
+  rot.close()
+
+  // In-flight search rechecks query against rotated provider keys before dispatching rerank.
+  const rerankGate = Promise.withResolvers()
+  const rrCalls = []
+  const rr = fixture(t, {
+    path: join(dir, 'rerank-rot.db'),
+    provider: async (url, init) => {
+      const body = JSON.parse(init.body)
+      rrCalls.push({ url, body })
+      if (url.endsWith('/embeddings') && body.input === 'delayedKey77') await rerankGate.promise
+      return mockModels(url, init)
+    },
+  })
+  await rr.configure(['embedding', 'rerank'])
+  for (let i = 0; i < 4; i++) {
+    await rr.service.create({
+      scope,
+      id: 'rr-' + i,
+      draft: { title: '发布清单 ' + i, body: '说明常规版本发布流程 #' + i },
+    })
+  }
+  await rr.drain()
+  rrCalls.length = 0
+  const searchInFlight = rr.service.list({ scope, query: 'delayedKey77' })
+  await new Promise((r) => setImmediate(r))
+  const rrSt = await rr.ai('status')
+  const rrModel = rrSt.models.find((m) => m.role === 'rerank')
+  await rr.ai('connection', {
+    role: 'rerank',
+    connectionRevision: rrSt.connectionRevision,
+    url: rrModel.url,
+    model: rrModel.model,
+    limit: rrModel.limit,
+    apiKey: 'delayedKey77',
+    reuse: false,
+  })
+  rerankGate.resolve()
+  const rrRes = await searchInFlight
+  assert.equal(rrRes.rerankIssue, 'private')
+  assert.ok(!rrCalls.some((c) => c.url.includes('rerank')))
+  rr.close()
+
+  // Restart with a changed env key reconciles grants/jobs/summaries at startup and blocks query preflight & similarity.
+  const restartPath = join(dir, 'restart-key.db')
+  const r1 = fixture(t, { path: restartPath })
+  await r1.configure(['embedding'])
+  await r1.service.create({
+    scope,
+    id: 'env-only',
+    draft: { title: '环境密钥测试', body: '记录里包含 envRotSecret88 字段。' },
+  })
+  await r1.service.create({
+    scope,
+    id: 'sim-target',
+    draft: { title: '完全不相关主题', body: '另一个文本内容用于测试向量相似性。' },
+  })
+  await r1.drain()
+  // Give both rows identical normalized vectors so similarity would only come from vectors (not lexical overlap).
+  const sameVec = r1.db.getRow('global', 'env-only').embedding
+  r1.db.db.prepare('UPDATE memories SET embedding=? WHERE id=?').run(sameVec, 'sim-target')
+  r1.close()
+
+  const r2 = fixture(t, { path: restartPath, env: { ...modelEnv, AI_API_KEY: 'envRotSecret88' } })
+  const r2Status = await r2.ai('status', { estimate: true })
+  assert.equal(r2Status.counts.indexed, 1)
+  assert.equal(r2Status.counts.sensitive, 1)
+  assert.equal(r2Status.backfillEstimate.eligible, 1)
+  // Similar items for sim-target must NOT include env-only via vector similarity after restart reconciliation.
+  const sim = r2.service.similar({ scope, id: 'sim-target' })
+  assert.ok(!sim.items.some((i) => i.id === 'env-only'))
+  // If the only indexed item in a scope becomes ineligible on restart, search falls back to unindexed without calling provider.
+  r2.db.db.prepare("DELETE FROM memories WHERE id='sim-target'").run()
+  r2.db.db.prepare('DELETE FROM ai_allowed').run()
+  r2.close()
+  const r3 = fixture(t, { path: restartPath, env: { ...modelEnv, AI_API_KEY: 'envRotSecret88' } })
+  const searchRes = await r3.service.list({ scope, query: '其他查询' })
+  assert.equal(searchRes.fallback, 'unindexed')
+  assert.equal(r3.calls.length, 0)
+  // Pending reauthorization aligns both unindexed and pending counts even when queued jobs exist.
+  await r3.service.create({ scope, id: 'normal-reauth', draft: { title: '普通', body: '用于待重授权计数对齐测试。' } })
+  const reauthRow = r3.db.getRow('global', 'normal-reauth')
+  const curRev = r3.db.db.prepare("SELECT revision FROM ai_policy WHERE scope_key='*'").get().revision
+  r3.db.db
+    .prepare("INSERT OR REPLACE INTO ai_jobs(pk,kind,version,revision,run_at,attempts) VALUES(?,'embedding',?,?,0,0)")
+    .run(reauthRow.pk, reauthRow.version, curRev)
+  r3.db.db.prepare("UPDATE ai_policy SET signature='stale' WHERE scope_key='*'").run()
+  const reauthSt = await r3.ai('status', { estimate: true })
+  assert.equal(reauthSt.policy.changed, true)
+  assert.equal(reauthSt.counts.unindexed, reauthSt.backfillEstimate.unindexed)
+  assert.equal(reauthSt.counts.unindexedPending, 0)
+  assert.equal(reauthSt.backfillEstimate.pending, 0)
+  r3.close()
+
+  // Verify dashboard renders skipped breakdown in CN and EN on Usage and Features tabs.
+  const { dashboard } = await import('../web/intelligence.js')
+  const prevDoc = globalThis.document
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+  })
+  const makeNode = (tag, text = '') => {
+    const node = {
+      tag,
+      textContent: String(text),
+      className: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: '',
+      children: [],
+      dataset: {},
+      isConnected: true,
+      parentNode: null,
+      attributes: new Map(),
+      append(...items) {
+        for (const item of items) {
+          if (item && typeof item === 'object') item.parentNode = this
+          this.children.push(item)
+        }
+      },
+      prepend(...items) {
+        for (const item of items) {
+          if (item && typeof item === 'object') item.parentNode = this
+          this.children.unshift(item)
+        }
+      },
+      replaceChildren(...items) {
+        this.children = []
+        this.append(...items)
+      },
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v))
+      },
+      addEventListener() {},
+      remove() {},
+      querySelector() {
+        return null
+      },
+      querySelectorAll() {
+        return []
+      },
+    }
+    return node
+  }
+  globalThis.document = {
+    createElementNS: () => makeNode('svg'),
+    createTextNode: (txt) => ({ textContent: String(txt) }),
+  }
+  const collectTexts = (node, out = []) => {
+    if (!node) return out
+    if (node.textContent) out.push(node.textContent)
+    for (const c of node.children || []) collectTexts(c, out)
+    return out
+  }
+  const renderTab = async (tab, trFn = (cn) => cn, overrides = {}) => {
+    const root = makeNode('root')
+    const inputs = []
+    const buttons = []
+    await dashboard({
+      root,
+      key: 'global',
+      tr: trFn,
+      tab,
+      date: () => 'now',
+      group: (p, cls) => {
+        const n = makeNode('div')
+        n.className = cls || ''
+        p.append(n)
+        return n
+      },
+      button: (p, label, fn) => {
+        const b = makeNode('button', label)
+        b.onclick = fn
+        buttons.push(b)
+        p.append(b)
+        return b
+      },
+      input: (p, label, type, value = '') => {
+        const i = makeNode('input')
+        i.label = label
+        i.type = type
+        i.value = String(value ?? '')
+        i.valueAsNumber = Number(value || 0)
+        i.validity = { valid: true }
+        i.reportValidity = () => true
+        inputs.push(i)
+        p.append(i)
+        return i
+      },
+      add: (p, tag, text) => {
+        const n = makeNode(tag, text)
+        p.append(n)
+        return n
+      },
+      run: (fn) => fn(),
+      refresh: async () => {},
+      ask: () => {},
+      ignore: async () => {},
+      call: (action, params) => f.ai(action, params),
+      ...overrides,
+    })
+    return { texts: collectTexts(root), root, inputs, buttons }
+  }
+
+  const usageCn = await renderTab('usage')
+  assert.ok(usageCn.texts.includes('已跳过 2 条（敏感过滤 1 / 受保护 1）'))
+  const featuresCn = await renderTab('features')
+  assert.ok(featuresCn.texts.some((txt) => txt.includes('已跳过 2 条（敏感过滤 1 / 受保护 1）')))
+
+  const usageEn = await renderTab('usage', (_cn, en) => en)
+  assert.ok(usageEn.texts.includes('Skipped 2 (sensitive 1 / protected 1)'))
+  const featuresEn = await renderTab('features', (_cn, en) => en)
+  assert.ok(featuresEn.texts.some((txt) => txt.includes('Skipped 2 (sensitive 1 / protected 1)')))
+
+  // Polling during backfill estimation refreshes consistent snapshot (never mixes stale estimate with new counts).
+  const timers = []
+  t.mock.method(globalThis, 'setTimeout', (cb) => {
+    timers.push(cb)
+    return timers.length
+  })
+  t.mock.method(globalThis, 'clearTimeout', () => {})
+
+  let pollPhase = 0
+  const base = await f.ai('status', { estimate: true })
+  const statusAt = (phase) => {
+    if (phase === 0) {
+      return {
+        ...base,
+        proof: 'proof-stable',
+        queue: { pending: 1, failed: 0, retrying: 0 },
+        counts: { ...base.counts, total: 4, indexed: 1, unindexed: 1, unindexedPending: 1, unindexedWaiting: 0, protected: 1, sensitive: 1, skipped: 2 },
+        backfillEstimate: { ...base.backfillEstimate, eligible: 2, embedding: 1, unindexed: 1, pending: 1, waiting: 0, reusable: 0, sensitive: 1 },
+      }
+    }
+    if (phase === 1) {
+      // Normal indexing completion (same proof, embedding drops 1 -> 0).
+      return {
+        ...base,
+        proof: 'proof-stable',
+        queue: { pending: 1, failed: 0, retrying: 0 },
+        counts: { ...base.counts, total: 4, indexed: 2, unindexed: 0, unindexedPending: 0, unindexedWaiting: 0, protected: 1, sensitive: 1, skipped: 2 },
+        backfillEstimate: { ...base.backfillEstimate, eligible: 2, embedding: 0, unindexed: 0, pending: 0, waiting: 0, reusable: 0, sensitive: 1 },
+      }
+    }
+    // Inventory changed (new proof, total 5, sensitive 2).
+    return {
+      ...base,
+      proof: 'proof-changed',
+      queue: { pending: 0, failed: 0, retrying: 0 },
+      counts: { ...base.counts, total: 5, indexed: 2, unindexed: 0, unindexedPending: 0, unindexedWaiting: 0, protected: 1, sensitive: 2, skipped: 3 },
+      backfillEstimate: { ...base.backfillEstimate, eligible: 2, embedding: 0, unindexed: 0, pending: 0, waiting: 0, reusable: 0, sensitive: 2 },
+    }
+  }
+  const pollRes = await renderTab('features', (_cn, en) => en, {
+    call: async (action, params = {}) => {
+      if (action === 'status') {
+        const s = statusAt(pollPhase)
+        return params.estimate ? s : { ...s, backfillEstimate: undefined }
+      }
+      return {}
+    },
+    poll: async (action, params = {}) => {
+      if (action === 'status') {
+        const s = statusAt(pollPhase)
+        return params.estimate ? s : { ...s, backfillEstimate: undefined }
+      }
+      return {}
+    },
+  })
+  const backfillBox = pollRes.inputs.find((i) => i.type === 'checkbox')
+  backfillBox.checked = true
+  backfillBox.onchange()
+  await new Promise((r) => setImmediate(r))
+  assert.ok(collectTexts(pollRes.root).some((txt) => txt.includes('reusable vectors 1')))
+
+  // Poll phase 1: indexing completed -> estimate automatically refreshes to reusable vectors 2!
+  pollPhase = 1
+  await timers.shift()()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(backfillBox.checked, true)
+  assert.ok(collectTexts(pollRes.root).some((txt) => txt.includes('reusable vectors 2')))
+
+  // Poll phase 2: inventory changed (proof changed) -> backfill unchecks cleanly instead of showing mixed counts!
+  pollPhase = 2
+  await timers.shift()()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(backfillBox.checked, false)
+  assert.ok(!collectTexts(pollRes.root).some((txt) => txt.includes('All scopes total 5 · eligible 2')))
+
+  // Race regression: an in-flight estimate superseded by a newer poll (which stops polling) must not commit stale data.
+  pollPhase = 0
+  const raceGate = Promise.withResolvers()
+  let raceEstimateCalls = 0
+  const raceRes = await renderTab('features', (_cn, en) => en, {
+    call: async (action, params = {}) => {
+      if (action === 'status') {
+        if (params.estimate) {
+          raceEstimateCalls++
+          if (raceEstimateCalls === 1) return raceGate.promise
+          return statusAt(pollPhase)
+        }
+        return { ...statusAt(pollPhase), backfillEstimate: undefined }
+      }
+      return {}
+    },
+    poll: async (action, params = {}) => {
+      if (action === 'status') {
+        const s = statusAt(pollPhase)
+        return params.estimate ? s : { ...s, backfillEstimate: undefined }
+      }
+      return {}
+    },
+  })
+  const raceBox = raceRes.inputs.find((i) => i.type === 'checkbox')
+  const raceSave = raceRes.buttons.find((b) => b.textContent === 'Save settings')
+  // 1. Start estimate (in-flight on phase 0, total 4).
+  raceBox.checked = true
+  raceBox.onchange()
+  await new Promise((r) => setImmediate(r))
+  // 2. Newer poll arrives (phase 2, total 5, queue.pending 0 -> polling stops!).
+  pollPhase = 2
+  await timers.shift()()
+  await new Promise((r) => setImmediate(r))
+  // 3. Stale phase-0 estimate resolves -> MUST trigger re-fetch and reject/uncheck on proof mismatch!
+  raceGate.resolve(statusAt(0))
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(raceBox.checked, false)
+  assert.equal(raceSave.disabled, true)
+  assert.ok(!collectTexts(raceRes.root).some((txt) => txt.includes('All scopes total 4 · eligible 2')))
+
+  // In Basic mode, manage('info') omits cloudSkipped and Usage omits skipped caption.
+  await f.configure([])
+  assert.equal(f.service.manage('info', { scope, id: 'secret-note' }).item.cloudSkipped, undefined)
+  const basicUsage = await renderTab('usage')
+  assert.ok(!basicUsage.texts.some((txt) => txt.includes('已跳过')))
+  assert.ok(basicUsage.texts.some((txt) => txt.includes('已缓存 2 条')))
 })

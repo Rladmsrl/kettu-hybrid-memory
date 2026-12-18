@@ -1,6 +1,6 @@
 {
   "name": "kettu-hybrid-memory",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "type": "module",
   "description": "Self-hosted Kettu memory server and plugin with Chinese full-text search, revision history, trash recovery and optional AI organization.",

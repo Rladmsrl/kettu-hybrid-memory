@@ -30,6 +30,7 @@ const assert = (ok) => {
 const check = (ok) => {
   if (!ok) throw new MemoryServiceError('conflict', 'Refresh and review this scope again', 409)
 }
+const SITE = '*'
 const active = 'deleted_at IS NULL AND archived_at IS NULL'
 const day = (time) => new Date(time).toISOString().slice(0, 10)
 const tokens = (n) => (Number.isSafeInteger(n) && n > 0 && n < 1e8 ? n : 0)
@@ -52,21 +53,22 @@ export class Intelligence {
     this.hasAuth = !!service.config.apiToken
     this.requests = new Map()
     this.drafts = new Map()
+    this.eligibilityCache = new Map()
     this.connections = new Connections(service.config)
     this.auto = new Optimization(this)
     this.options = {
       fetchImpl,
       now: this.now,
-      charge: (key, role, start) => {
+      charge: (_key, role, start) => {
         const result = this.sql
           .prepare(
             `INSERT INTO ai_usage(day,scope_key,role,calls) VALUES (?,?,?,1)
           ON CONFLICT(day,scope_key,role) DO UPDATE SET calls=calls+1 WHERE calls<?`,
           )
-          .run(day(start), key, role, this.pool.status(role).limit)
+          .run(day(start), SITE, role, this.pool.status(role).limit)
         if (!result.changes) throw new ModelError('budget')
       },
-      record: (key, role, usage, failed, ms, start) => {
+      record: (_key, role, usage, failed, ms, start) => {
         if (this.closed) return
         const total = tokens(usage?.total_tokens)
         const out = usage?.output_tokens ?? usage?.completion_tokens
@@ -77,11 +79,58 @@ export class Intelligence {
             `UPDATE ai_usage SET input=input+?,output=output+?,failed=failed+?,ms=ms+?
           WHERE day=? AND scope_key=? AND role=?`,
           )
-          .run(input, output, +failed, ms, day(start), key, role)
+          .run(input, output, +failed, ms, day(start), SITE, role)
       },
     }
     this.pool = new ModelPool(this.connections.config(), this.options)
     this.restoreDimensions()
+    this.reconcileEligibility()
+  }
+
+  // Prune grants, jobs, review reports and active derived automation whose sources are no longer
+  // sendable (e.g. after a restart with rotated environment keys or stricter sensitivity rules),
+  // while preserving explicit disabled=1 undo markers.
+  reconcileEligibility() {
+    const candidates = this.sql
+      .prepare(
+        `SELECT pk,version FROM memories WHERE pk IN (
+          SELECT pk FROM ai_allowed
+          UNION SELECT pk FROM ai_jobs
+          UNION SELECT pk FROM ai_auto WHERE disabled=0
+          UNION SELECT peer FROM ai_auto WHERE disabled=0
+          UNION SELECT pk FROM ai_reports
+        )`,
+      )
+      .all()
+    if (!candidates.length) return
+    const ineligible = []
+    for (const row of candidates) {
+      if (!this.eligibilityFor(row.pk, row.version).canSend) ineligible.push(row.pk)
+    }
+    if (!ineligible.length) return
+    const removeGrant = this.sql.prepare('DELETE FROM ai_allowed WHERE pk=?')
+    const removeJobs = this.sql.prepare('DELETE FROM ai_jobs WHERE pk=?')
+    const removeReports = this.sql.prepare('DELETE FROM ai_reports WHERE pk=?')
+    const removeAuto = this.sql.prepare('DELETE FROM ai_auto WHERE disabled=0 AND (pk=? OR peer=?)')
+    for (const pk of ineligible) {
+      removeGrant.run(pk)
+      removeJobs.run(pk)
+      removeReports.run(pk)
+      removeAuto.run(pk, pk)
+    }
+  }
+
+  vectorClearGen() {
+    const row = this.sql.prepare("SELECT value FROM ai_meta WHERE key='vector_clear_gen'").get()
+    return Number(row?.value) || 0
+  }
+
+  bumpVectorClearGen() {
+    const next = this.vectorClearGen() + 1
+    this.sql
+      .prepare("INSERT OR REPLACE INTO ai_meta(key,value) VALUES('vector_clear_gen',?)")
+      .run(String(next))
+    return next
   }
 
   // Prevent the first response after a restart from silently mixing incompatible vectors.
@@ -89,23 +138,25 @@ export class Intelligence {
     const sample = this.sql
       .prepare(
         `SELECT length(embedding) AS bytes FROM memories
-      WHERE embedding_model=? AND embedding_version=version AND length(embedding) BETWEEN 4 AND 32768
-      AND length(embedding)%4=0 AND ${active} AND is_protected=0 ORDER BY pk LIMIT 1`,
+      WHERE embedding_model=? AND embedding_version=version AND embedding IS NOT NULL
+      AND length(embedding) BETWEEN 4 AND 32768 AND length(embedding)%4=0 AND ${active}
+      ORDER BY updated_at DESC, pk DESC LIMIT 1`,
       )
       .get(this.pool.vectorId)
     this.pool.dimensions = sample ? sample.bytes / 4 : null
   }
 
   authorization(selected) {
-    const signature = this.pool.signature(selected)
+    const canonical = roles.filter((r) => selected.includes(r))
+    const signature = this.pool.signature(canonical)
     // Prior grants were for suggestions and on-demand drafts, not unattended model calls.
-    return selected.some((r) => r === 'decision' || r === 'chat')
+    return canonical.some((r) => r === 'decision' || r === 'chat')
       ? digest(['automatic-context-v1', signature])
       : signature
   }
 
-  policy(key) {
-    const raw = this.sql.prepare('SELECT * FROM ai_policy WHERE scope_key=?').get(key)
+  policy(_key) {
+    const raw = this.sql.prepare('SELECT * FROM ai_policy WHERE scope_key=?').get(SITE)
     const selected = raw ? JSON.parse(raw.roles) : []
     const configured = selected.filter((role) => this.pool.status(role).ready)
     const changed =
@@ -126,6 +177,11 @@ export class Intelligence {
       changed: !!changed,
       paused: !!raw?.paused,
     }
+  }
+
+  cancelAll() {
+    for (const controller of this.requests.keys()) controller.abort()
+    this.drafts.clear()
   }
 
   cancel(key) {
@@ -179,9 +235,13 @@ export class Intelligence {
         this.policy(key).revision === p.revision &&
         this.policy(key).enabled.includes('rerank') &&
         this.pool.vectorId === model,
-      allowed: (row) => this.allowed(row),
+      allowed: (row) => this.allowed(row) && this.eligibilityFor(row.pk, row.version).canSend,
       rerank: p.enabled.includes('rerank')
         ? (query, rows, timeout) => {
+            if (blockedText(query) || this.containsKey(query)) {
+              client.rerankIssue = 'private'
+              return null
+            }
             if (rows[0].title.toLowerCase() === query.toLowerCase()) return null
             const slots = []
             rows.slice(0, 8).forEach((row, i) => {
@@ -216,16 +276,23 @@ export class Intelligence {
           client.fallback = 'exact'
           return null
         }
-        if (
-          !this.db.readAt(this.now(), () =>
-            this.sql
-              .prepare(
-                `SELECT 1 FROM recalled WHERE scope_key=? AND embedding_model=?
-          AND embedding_version=version AND is_protected=0 AND pk IN (SELECT pk FROM ai_allowed) LIMIT 1`,
-              )
-              .get(key, model),
-          )
-        ) {
+        const dims = this.pool.dimensions
+        const dimBytes = dims ? dims * 4 : null
+        const hasEligibleIndexed = this.db.readAt(this.now(), () => {
+          for (const r of this.sql
+            .prepare(
+              `SELECT pk,version FROM recalled WHERE scope_key=? AND embedding_model=?
+          AND embedding_version=version AND embedding IS NOT NULL
+          AND length(embedding)>=4 AND length(embedding)%4=0
+          AND (? IS NULL OR length(embedding)=?) AND is_protected=0
+          AND EXISTS(SELECT 1 FROM ai_allowed a WHERE a.pk=recalled.pk AND a.version=recalled.version)`,
+            )
+            .iterate(key, model, dims, dimBytes)) {
+            if (this.eligibilityFor(r.pk, r.version).canSend) return true
+          }
+          return false
+        })
+        if (!hasEligibleIndexed) {
           client.fallback = 'unindexed'
           return null
         }
@@ -247,10 +314,66 @@ export class Intelligence {
     return !!grant && (role === 'embedding' || JSON.parse(grant.extras).includes(role))
   }
 
+  hasValidVector(row) {
+    if (!row || row.embedding_model !== this.pool.vectorId || row.embedding_version !== row.version)
+      return false
+    const bytes =
+      row.embedding_bytes != null
+        ? Number(row.embedding_bytes)
+        : row.embedding
+          ? (row.embedding.byteLength ?? row.embedding.length ?? 0)
+          : 0
+    if (bytes < 4 || bytes % 4 !== 0) return false
+    return this.pool.dimensions == null || bytes === this.pool.dimensions * 4
+  }
+
+  eligibilityFor(pk, version) {
+    const hit = this.eligibilityCache.get(pk)
+    if (hit && hit.version === version) return hit
+    const row = this.sql
+      .prepare(
+        'SELECT title,description,body,is_protected,deleted_at,archived_at FROM memories WHERE pk=? AND version=?',
+      )
+      .get(pk, version)
+    if (!row) {
+      return { version, canSend: false, embedUnits: 0, excerptUnits: 0, chatEligible: false }
+    }
+    const ok = this.canSend(row)
+    const entry = ok
+      ? {
+          version,
+          canSend: true,
+          embedUnits: inputUnits(buildEmbeddingText(row)),
+          excerptUnits: inputUnits(excerpt(row)),
+          chatEligible: !!row.body.trim() && !truncated(row),
+        }
+      : { version, canSend: false, embedUnits: 0, excerptUnits: 0, chatEligible: false }
+    this.eligibilityCache.set(pk, entry)
+    return entry
+  }
+
+  async warmEligibility() {
+    const rows = this.sql
+      .prepare(`SELECT pk,version FROM memories WHERE is_protected=0 AND ${active}`)
+      .all()
+    if (this.eligibilityCache.size > rows.length + 10000) {
+      const live = new Set(rows.map((r) => r.pk))
+      for (const pk of this.eligibilityCache.keys()) {
+        if (!live.has(pk)) this.eligibilityCache.delete(pk)
+      }
+    }
+    let scanned = 0
+    for (const row of rows) {
+      const hit = this.eligibilityCache.get(row.pk)
+      if (hit && hit.version === row.version) continue
+      this.eligibilityFor(row.pk, row.version)
+      if (++scanned % 200 === 0) await new Promise((r) => setImmediate(r))
+    }
+  }
+
   needsJob(row, kind) {
     if (kind === 'chat') return !!row.body.trim() && !truncated(row)
-    if (kind === 'embedding')
-      return row.embedding_model !== this.pool.vectorId || row.embedding_version !== row.version
+    if (kind === 'embedding') return !this.hasValidVector(row)
     return kind === 'decision'
   }
 
@@ -267,22 +390,24 @@ export class Intelligence {
     }
   }
 
-  checkVerificationBudget(key) {
+  checkVerificationBudget(_key) {
     const verifier = this.pool.status('decision')
     if (verifier.retryMs) throw new ModelError('cooldown')
     const used = this.sql
       .prepare("SELECT calls FROM ai_usage WHERE day=? AND scope_key=? AND role='decision'")
-      .get(day(this.now()), key)
+      .get(day(this.now()), SITE)
     if (used?.calls >= verifier.limit) throw new ModelError('budget')
   }
 
   // Deliberately no external calls from SQL transactions, write requests or session startup.
   async tick() {
     if (this.closed || this.busy || !this.hasAuth || this.legacy) return false
+    const sitePolicy = this.policy()
+    if (sitePolicy.changed || !sitePolicy.enabled.length) return false
     const job = this.sql
       .prepare(
         `SELECT j.*,m.scope_key FROM ai_jobs j JOIN memories m ON m.pk=j.pk
-      JOIN ai_policy a ON a.scope_key=m.scope_key AND a.revision=j.revision
+      JOIN ai_policy a ON a.scope_key=? AND a.revision=j.revision
       WHERE a.paused=0 AND j.run_at<=?
         AND (j.kind<>'chat' OR NOT EXISTS (
           SELECT 1 FROM ai_jobs d WHERE d.pk=j.pk AND d.kind='decision' AND d.run_at IS NOT NULL))
@@ -291,7 +416,7 @@ export class Intelligence {
           WHERE v.peer=j.pk AND v.pk<>j.pk AND w.run_at IS NOT NULL))
       ORDER BY j.run_at, j.kind='chat', j.kind='decision', j.pk LIMIT 1`,
       )
-      .get(this.now())
+      .get(SITE, this.now())
     if (!job) return false
     const key = job.scope_key,
       args = [job.pk, job.kind, job.version, job.revision]
@@ -426,109 +551,221 @@ export class Intelligence {
     return true
   }
 
-  // Count work the same way as configure(backfill) without granting access,
+  // Count work across all scopes the same way as configure(backfill) without granting access,
   // reading vector blobs, or returning any source strings to the browser.
-  backfillEstimate(key) {
+  backfillEstimate() {
+    const p = this.policy()
+    const embEnabled = p.enabled.includes('embedding')
     const result = {
       eligible: 0,
+      sensitive: 0,
       embedding: 0,
+      unindexed: 0,
+      waiting: 0,
+      pending: 0,
+      waitingEmbedding: 0,
+      waitingEmbeddingInput: 0,
+      reusable: 0,
       chat: 0,
       embeddingInput: 0,
       decisionInput: 0,
       chatInput: 0,
     }
     const rows = this.sql.prepare(
-      'SELECT title,description,body,version,embedding_model,embedding_version FROM memories ' +
-        'WHERE scope_key=? AND is_protected=0 AND ' +
-        active,
+      `SELECT pk,version,embedding_model,embedding_version,length(embedding) AS embedding_bytes,
+        EXISTS(SELECT 1 FROM ai_allowed a WHERE a.pk=memories.pk AND a.version=memories.version) AS has_grant,
+        EXISTS(SELECT 1 FROM ai_jobs j WHERE j.pk=memories.pk AND j.kind='embedding'
+          AND j.version=memories.version AND j.revision=? AND j.run_at IS NOT NULL) AS queued
+      FROM memories WHERE is_protected=0 AND ${active}`,
     )
-    for (const row of rows.iterate(key)) {
-      if (!this.canSend(row)) continue
-      result.eligible++
-      const units = inputUnits(excerpt(row))
-      result.decisionInput += units
-      if (this.needsJob(row, 'embedding')) {
-        result.embedding++
-        result.embeddingInput += inputUnits(buildEmbeddingText(row))
+    for (const row of rows.iterate(p.revision)) {
+      const info = this.eligibilityFor(row.pk, row.version)
+      if (!info.canSend) {
+        result.sensitive++
+        continue
       }
-      if (this.needsJob(row, 'chat')) {
+      result.eligible++
+      result.decisionInput += info.excerptUnits
+      const needsVec = !this.hasValidVector(row)
+      const hasGrant = embEnabled && Boolean(row.has_grant)
+      if (needsVec) {
+        result.embedding++
+        result.embeddingInput += info.embedUnits
+      }
+      if (!hasGrant || needsVec) {
+        result.unindexed++
+        if (embEnabled && row.queued && needsVec) {
+          result.pending++
+        } else {
+          result.waiting++
+          if (needsVec) {
+            result.waitingEmbedding++
+            result.waitingEmbeddingInput += info.embedUnits
+          } else {
+            result.reusable++
+          }
+        }
+      }
+      if (info.chatEligible) {
         result.chat++
-        result.chatInput += units
+        result.chatInput += info.excerptUnits
       }
     }
     return result
   }
 
-  status(key, estimate = false) {
-    const p = this.policy(key)
-    const counts = this.sql
+  status(key, opts = false) {
+    const estimate = typeof opts === 'boolean' ? opts : opts?.estimate === true
+    const light = typeof opts === 'object' && opts?.light === true
+    const p = this.policy()
+    const baseCounts = this.sql
       .prepare(
         `SELECT count(*) AS total,
-      count(*) FILTER(WHERE embedding_model=? AND embedding_version=version AND is_protected=0 AND pk IN (SELECT pk FROM ai_allowed)) AS indexed,
       count(*) FILTER(WHERE is_protected=1) AS protected
-      FROM memories WHERE scope_key=? AND ${active}`,
+      FROM memories WHERE ${active}`,
       )
-      .get(this.pool.vectorId, key)
-    if (!p.enabled.includes('embedding')) counts.indexed = 0
+      .get()
+    const embEnabled = p.enabled.includes('embedding')
+    let indexed = 0
+    let sensitive = 0
+    let unindexed = 0
+    let unindexedPending = 0
+    let unindexedFailed = 0
+    const activeRows = embEnabled
+      ? this.sql
+          .prepare(
+            `SELECT pk,version,embedding_model,embedding_version,length(embedding) AS embedding_bytes,
+          EXISTS(SELECT 1 FROM ai_allowed a WHERE a.pk=memories.pk AND a.version=memories.version) AS has_grant,
+          EXISTS(SELECT 1 FROM ai_jobs j WHERE j.pk=memories.pk AND j.kind='embedding'
+            AND j.version=memories.version AND j.revision=? AND j.run_at IS NOT NULL) AS queued,
+          EXISTS(SELECT 1 FROM ai_jobs j WHERE j.pk=memories.pk AND j.kind='embedding'
+            AND j.version=memories.version AND j.revision=? AND j.run_at IS NULL) AS failed
+        FROM memories WHERE is_protected=0 AND ${active}`,
+          )
+          .iterate(p.revision, p.revision)
+      : this.sql
+          .prepare(
+            `SELECT pk,version,0 AS has_grant,0 AS queued,0 AS failed
+        FROM memories WHERE is_protected=0 AND ${active}`,
+          )
+          .iterate()
+    for (const row of activeRows) {
+      if (!this.eligibilityFor(row.pk, row.version).canSend) {
+        sensitive++
+        continue
+      }
+      const hasVec = embEnabled && this.hasValidVector(row)
+      if (embEnabled && row.has_grant && hasVec) {
+        indexed++
+        continue
+      }
+      unindexed++
+      if (embEnabled && row.queued && !hasVec) unindexedPending++
+      else if (embEnabled && row.failed) unindexedFailed++
+    }
+    const counts = {
+      total: baseCounts.total,
+      indexed,
+      protected: baseCounts.protected,
+      sensitive,
+      skipped: baseCounts.protected + sensitive,
+      unindexed,
+      unindexedPending,
+      unindexedFailed,
+      unindexedWaiting: Math.max(0, unindexed - unindexedPending),
+    }
     const queue = this.sql
       .prepare(
         `SELECT count(*) FILTER(WHERE run_at IS NOT NULL) AS pending,
        count(*) FILTER(WHERE run_at IS NULL) AS failed,
        count(*) FILTER(WHERE issue IS NOT NULL AND run_at IS NOT NULL) AS retrying
-       FROM ai_jobs j JOIN memories m ON j.pk=m.pk WHERE m.scope_key=?`,
+       FROM ai_jobs`,
       )
-      .get(key)
+      .get()
     const usage = this.sql
       .prepare('SELECT role,calls,failed,input,output,ms FROM ai_usage WHERE day=? AND scope_key=?')
-      .all(day(this.now()), key)
+      .all(day(this.now()), SITE)
     const models = roles.map((r) => ({
       ...this.pool.status(r),
       ...this.connections.view(r, this.pool.config),
     }))
-    // A count, max PK and version sum can be identical for two different backfill sets.
-    const inventory = createHash('sha256')
-    for (const row of this.sql
-      .prepare(
-        `SELECT pk,version,is_protected FROM memories WHERE scope_key=? AND ${active} ORDER BY pk`,
-      )
-      .iterate(key))
-      inventory.update(JSON.stringify([row.pk, row.version, row.is_protected]))
-    const proof = digest([
-      key,
-      p.revision,
-      this.pool.signature(roles),
-      this.connections.revision,
-      inventory.digest('hex'),
-    ])
-    const changes = this.sql
-      .prepare(
-        `SELECT c.id,c.effective,a.id AS priorId,b.id AS latestId,a.title AS prior,b.title AS latest
+    let proof = null
+    if (!light) {
+      // A count, max PK and version sum can be identical for two different backfill sets.
+      const inventory = createHash('sha256')
+      for (const row of this.sql
+        .prepare(`SELECT pk,version,is_protected FROM memories WHERE ${active} ORDER BY pk`)
+        .iterate())
+        inventory.update(JSON.stringify([row.pk, row.version, row.is_protected]))
+      const failedEmbeddings = this.sql
+        .prepare("SELECT pk,version FROM ai_jobs WHERE kind='embedding' AND run_at IS NULL ORDER BY pk")
+        .all()
+        .map((r) => [r.pk, r.version])
+      proof = digest([
+        SITE,
+        p.revision,
+        Number(p.paused),
+        this.vectorClearGen(),
+        this.pool.dimensions,
+        failedEmbeddings,
+        this.pool.signature(roles),
+        this.connections.revision,
+        inventory.digest('hex'),
+      ])
+    }
+    const changes = light
+      ? []
+      : this.sql
+          .prepare(
+            `SELECT c.id,c.effective,a.id AS priorId,b.id AS latestId,a.title AS prior,b.title AS latest
       FROM ai_changes c JOIN memories a ON a.pk=c.prior JOIN memories b ON b.pk=c.latest
       WHERE a.scope_key=? AND b.scope_key=? ORDER BY c.id DESC`,
-      )
-      .all(key, key)
-    const notes = this.sql
-      .prepare(
-        'SELECT m.id,m.pk,m.title,m.version FROM ai_notes n JOIN memories m ON n.pk=m.pk WHERE m.scope_key=?',
-      )
-      .all(key)
-    const scores = this.sql
-      .prepare(
-        'SELECT m.id,m.pk,m.title,m.version,s.value FROM ai_scores s JOIN memories m ON s.pk=m.pk WHERE m.scope_key=?',
-      )
-      .all(key)
+          )
+          .all(key, key)
+    const notes = light
+      ? []
+      : this.sql
+          .prepare(
+            'SELECT m.id,m.pk,m.title,m.version FROM ai_notes n JOIN memories m ON n.pk=m.pk WHERE m.scope_key=?',
+          )
+          .all(key)
+    const scores = light
+      ? []
+      : this.sql
+          .prepare(
+            'SELECT m.id,m.pk,m.title,m.version,s.value FROM ai_scores s JOIN memories m ON s.pk=m.pk WHERE m.scope_key=?',
+          )
+          .all(key)
     const vectors = this.sql
-      .prepare(
-        "SELECT count(*) AS n FROM memories WHERE scope_key=? AND embedding_model LIKE 'khm:%'",
-      )
-      .get(key).n
+      .prepare("SELECT count(*) AS n FROM memories WHERE embedding_model LIKE 'khm:%'")
+      .get().n
+    const totalAutomatic = this.sql
+      .prepare('SELECT count(*) AS n FROM ai_auto WHERE disabled=0')
+      .get().n
+    const hasScopedHistory = light
+      ? false
+      : Boolean(
+          totalAutomatic > 0 ||
+            changes.length ||
+            notes.length ||
+            scores.length ||
+            this.sql
+              .prepare(
+                `SELECT EXISTS(SELECT 1 FROM ai_changes c JOIN memories a ON a.pk=c.prior JOIN memories b ON b.pk=c.latest WHERE a.scope_key=b.scope_key)
+                 OR EXISTS(SELECT 1 FROM ai_notes n JOIN memories m ON n.pk=m.pk)
+                 OR EXISTS(SELECT 1 FROM ai_scores s JOIN memories m ON s.pk=m.pk) AS ok`,
+              )
+              .get().ok,
+        )
     return {
-      ...(estimate ? { backfillEstimate: this.backfillEstimate(key) } : {}),
+      ...(estimate ? { backfillEstimate: this.backfillEstimate() } : {}),
       automatic: this.sql
         .prepare(
           'SELECT count(*) AS n FROM ai_auto a JOIN memories m ON m.pk=a.pk WHERE m.scope_key=? AND a.disabled=0',
         )
         .get(key).n,
+      totalAutomatic,
+      hasScopedHistory,
       notes,
       scores,
       vectors,
@@ -543,11 +780,17 @@ export class Intelligence {
       changes,
       usage,
       limit: this.pool.config.limit,
-      proof,
+      ...(proof ? { proof } : {}),
     }
   }
 
+  requireSiteWide(payload) {
+    if (payload?.siteWide !== true)
+      throw new MemoryServiceError('conflict', 'Reload dashboard to confirm site-wide action', 409)
+  }
+
   configure(key, payload) {
+    this.requireSiteWide(payload)
     const selected = payload.roles
     assert(
       Array.isArray(selected) &&
@@ -577,63 +820,120 @@ export class Intelligence {
         VALUES(?,?,?,?,?)`,
         )
         .run(
-          key,
+          SITE,
           revision,
           JSON.stringify(selected),
           this.authorization(selected),
           Number(!!selected.length && previous.policy.paused),
         )
       const reset = !selected.length || previous.policy.changed || payload.backfill
-      const whereScope = 'pk IN (SELECT pk FROM memories WHERE scope_key=?)'
       // Keep explicit undo markers across backfill. Drop derived effects when their role is removed.
       if (previous.policy.changed || !selected.length)
-        this.sql.prepare('DELETE FROM ai_auto WHERE disabled=0 AND ' + whereScope).run(key)
+        this.sql.prepare('DELETE FROM ai_auto WHERE disabled=0').run()
       else {
         if (!selected.includes('decision'))
           this.sql
             .prepare(
-              "DELETE FROM ai_auto WHERE disabled=0 AND (kind<>'summary' OR json_extract(detail,'$.verified')=1) AND " +
-                whereScope,
+              "DELETE FROM ai_auto WHERE disabled=0 AND (kind<>'summary' OR json_extract(detail,'$.verified')=1)",
             )
-            .run(key)
+            .run()
         if (!selected.includes('chat'))
-          this.sql
-            .prepare("DELETE FROM ai_auto WHERE disabled=0 AND kind='summary' AND " + whereScope)
-            .run(key)
+          this.sql.prepare("DELETE FROM ai_auto WHERE disabled=0 AND kind='summary'").run()
       }
       if (reset) {
-        this.sql.prepare('DELETE FROM ai_allowed WHERE ' + whereScope).run(key)
-        this.sql.prepare('DELETE FROM ai_jobs WHERE ' + whereScope).run(key)
+        this.sql.prepare('DELETE FROM ai_allowed').run()
+        this.sql.prepare('DELETE FROM ai_jobs').run()
       } else {
         // Keep existing vector grants, never extend them to a newly selected provider.
         const list = JSON.stringify(selected)
         this.sql
           .prepare(
             `UPDATE ai_allowed SET extras=(SELECT json_group_array(value)
-          FROM json_each(ai_allowed.extras) WHERE value IN (SELECT value FROM json_each(?)))
-          WHERE ${whereScope}`,
+          FROM json_each(ai_allowed.extras) WHERE value IN (SELECT value FROM json_each(?)))`,
           )
-          .run(list, key)
+          .run(list)
         this.sql
-          .prepare(
-            `DELETE FROM ai_jobs WHERE kind NOT IN (SELECT value FROM json_each(?)) AND ${whereScope}`,
-          )
-          .run(list, key)
-        this.sql.prepare('UPDATE ai_jobs SET revision=? WHERE ' + whereScope).run(revision, key)
+          .prepare('DELETE FROM ai_jobs WHERE kind NOT IN (SELECT value FROM json_each(?))')
+          .run(list)
+        this.sql.prepare('UPDATE ai_jobs SET revision=?').run(revision)
       }
-      if (reset || !selected.includes('decision'))
-        this.sql.prepare('DELETE FROM ai_reports WHERE ' + whereScope).run(key)
+      if (reset || !selected.includes('decision')) this.sql.prepare('DELETE FROM ai_reports').run()
       if (selected.length && payload.backfill === true) {
-        const cfg = this.policy(key)
+        const cfg = this.policy()
         for (const row of this.sql
-          .prepare(`SELECT * FROM memories WHERE scope_key=? AND ${active}`)
-          .iterate(key))
-          this.enqueue(row, cfg)
+          .prepare(
+            `SELECT pk,scope_key,version,embedding_model,embedding_version,length(embedding) AS embedding_bytes
+          FROM memories WHERE is_protected=0 AND ${active}`,
+          )
+          .iterate()) {
+          const info = this.eligibilityFor(row.pk, row.version)
+          if (!info.canSend) continue
+          this.sql
+            .prepare('INSERT OR REPLACE INTO ai_allowed(pk,version,extras) VALUES(?,?,?)')
+            .run(row.pk, row.version, JSON.stringify(cfg.enabled.filter((r) => r !== 'embedding')))
+          const insert = this.sql.prepare(
+            'INSERT OR IGNORE INTO ai_jobs(pk,kind,version,revision,run_at) VALUES(?,?,?,?,?)',
+          )
+          for (const kind of cfg.enabled) {
+            const needed =
+              kind === 'embedding'
+                ? !this.hasValidVector(row)
+                : kind === 'chat'
+                  ? info.chatEligible
+                  : kind === 'decision'
+            if (needed) insert.run(row.pk, kind, row.version, cfg.revision, this.now())
+          }
+        }
       }
       return true
     })
-    if (changed) this.cancel(key)
+    if (changed) this.cancelAll()
     return this.status(key)
+  }
+
+  // One-click vector backfill across all scopes without expanding or resetting optional AI roles.
+  backfillVectors(key, payload) {
+    this.requireSiteWide(payload)
+    assert(this.hasAuth && !this.legacy)
+    assert(this.pool.status('embedding').ready)
+    return this.db.transaction(() => {
+      const previous = this.status(key)
+      check(previous.policy.revision === payload.revision)
+      check(previous.proof === payload.proof)
+      check(previous.policy.enabled.includes('embedding') && !previous.policy.changed)
+      const insertGrant = this.sql.prepare(
+        "INSERT OR IGNORE INTO ai_allowed(pk,version,extras) VALUES(?,?,'[]')",
+      )
+      const upsertJob = this.sql.prepare(
+        `INSERT INTO ai_jobs(pk,kind,version,revision,run_at,attempts,issue)
+         VALUES(?,'embedding',?,?,?,0,NULL)
+         ON CONFLICT(pk,kind) DO UPDATE SET
+           version=excluded.version,revision=excluded.revision,run_at=excluded.run_at,attempts=0,issue=NULL
+         WHERE ai_jobs.run_at IS NULL OR ai_jobs.version<>excluded.version OR ai_jobs.revision<>excluded.revision`,
+      )
+      let granted = 0,
+        queued = 0,
+        reused = 0,
+        alreadyPending = 0
+      const now = this.now()
+      for (const row of this.sql
+        .prepare(
+          `SELECT pk,version,embedding_model,embedding_version,length(embedding) AS embedding_bytes
+        FROM memories WHERE is_protected=0 AND ${active}`,
+        )
+        .iterate()) {
+        if (!this.eligibilityFor(row.pk, row.version).canSend) continue
+        const hasGrant = this.allowed(row, 'embedding')
+        const needsVec = !this.hasValidVector(row)
+        if (hasGrant && !needsVec) continue
+        if (!hasGrant && insertGrant.run(row.pk, row.version).changes) granted++
+        if (needsVec) {
+          if (upsertJob.run(row.pk, row.version, previous.policy.revision, now).changes) queued++
+          else alreadyPending++
+        } else reused++
+      }
+      return { ok: true, granted, queued, reused, alreadyPending }
+    })
   }
 
   review(key, { offset = 0, limit = 20 }) {
@@ -672,7 +972,8 @@ export class Intelligence {
         const live = pairs.flatMap((pair) => {
           const other = this.db.getRow(key, pair.ref.id)
           if (
-            !eligible(other) ||
+            !this.canSend(other) ||
+            !this.allowed(other, 'decision') ||
             other.pk !== pair.ref.pk ||
             other.version !== pair.ref.version ||
             ignored.has(Math.min(other.pk, row.pk) + ':' + Math.max(other.pk, row.pk))
@@ -832,7 +1133,10 @@ export class Intelligence {
 
   async handle(action, key, scope, p) {
     const policy = this.policy(key)
-    if (action === 'status') return this.status(key, p.estimate === true)
+    if (action === 'status') {
+      await this.warmEligibility()
+      return this.status(key, { estimate: p.estimate === true, light: p.light === true })
+    }
     if (action === 'optimizations') {
       const { offset = 0, limit = 20 } = p
       assert(
@@ -848,6 +1152,8 @@ export class Intelligence {
       const config = this.connections.update(p)
       const oldLimit = this.pool.status(p.role).limit
       const { affected, reconnected } = this.pool.reconfigure(config)
+      this.eligibilityCache.clear()
+      if (reconnected.length) this.reconcileEligibility()
       for (const [controller, request] of this.requests)
         if (reconnected.includes(request.role)) controller.abort()
       if (affected.includes('embedding')) this.restoreDimensions()
@@ -856,11 +1162,11 @@ export class Intelligence {
         const changed = this.sql
           .prepare(
             `UPDATE ai_policy SET signature='changed',revision=revision+1
-        WHERE EXISTS(SELECT 1 FROM json_each(roles) WHERE value IN (SELECT value FROM json_each(?)))
+        WHERE scope_key=? AND EXISTS(SELECT 1 FROM json_each(roles) WHERE value IN (SELECT value FROM json_each(?)))
         RETURNING scope_key`,
           )
-          .all(JSON.stringify(affected))
-        for (const row of changed) this.cancel(row.scope_key)
+          .all(SITE, JSON.stringify(affected))
+        if (changed.length) this.cancelAll()
       }
       // Budget deferrals normally sleep until UTC midnight. A Decision limit
       // can also be blocking a Chat verification. The worker rechecks grants,
@@ -877,7 +1183,14 @@ export class Intelligence {
       return { ok: true }
     }
     if (action === 'sources') return this.sources(key, p)
-    if (action === 'configure') return this.configure(key, p)
+    if (action === 'configure') {
+      if (p.backfill === true) await this.warmEligibility()
+      return this.configure(key, p)
+    }
+    if (action === 'backfillVectors') {
+      await this.warmEligibility()
+      return this.backfillVectors(key, p)
+    }
     if (action === 'review') return this.review(key, p)
     if (action === 'probe') {
       if (p.connectionRevision !== undefined)
@@ -1008,23 +1321,24 @@ export class Intelligence {
         )
         org.log('undoChange')
       } else if (action === 'retry') {
+        this.requireSiteWide(p)
         this.sql
-          .prepare(
-            `UPDATE ai_jobs SET issue=NULL,attempts=0,run_at=? WHERE issue IS NOT NULL
-          AND pk IN (SELECT pk FROM memories WHERE scope_key=?)`,
-          )
-          .run(this.now(), key)
+          .prepare('UPDATE ai_jobs SET issue=NULL,attempts=0,run_at=? WHERE issue IS NOT NULL')
+          .run(this.now())
       } else if (action === 'pause') {
+        this.requireSiteWide(p)
         assert(typeof p.paused === 'boolean')
-        this.sql.prepare('UPDATE ai_policy SET paused=? WHERE scope_key=?').run(+p.paused, key)
+        this.sql.prepare('UPDATE ai_policy SET paused=? WHERE scope_key=?').run(+p.paused, SITE)
       } else if (action === 'clearVectors') {
+        this.requireSiteWide(p)
         check(!policy.enabled.includes('embedding'))
         this.sql
           .prepare(
             `UPDATE memories SET embedding=NULL,embedding_version=NULL,embedding_model=NULL
-          WHERE scope_key=? AND embedding_model LIKE 'khm:%'`,
+          WHERE embedding_model LIKE 'khm:%'`,
           )
-          .run(key)
+          .run()
+        this.bumpVectorClearGen()
         this.restoreDimensions()
       } else assert(false)
       return { ok: true }

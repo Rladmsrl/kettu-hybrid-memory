@@ -161,6 +161,17 @@ export class MemoryDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_revisions_lookup
         ON memory_revisions(scope_key, memory_id, rev_id DESC);
+
+      CREATE TABLE IF NOT EXISTS web_sessions (
+        token_hash TEXT PRIMARY KEY,
+        token_fp   TEXT NOT NULL,
+        remember   INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_web_sessions_expires
+        ON web_sessions(expires_at);
     `)
     this.transaction(() => {
       const version = this.db.prepare('PRAGMA user_version').get().user_version
@@ -645,7 +656,7 @@ export class MemoryDatabase {
   scopeKeys() {
     return this.db
       .prepare(
-        'SELECT scope_key FROM memories UNION SELECT scope_key FROM organization UNION SELECT scope_key FROM ai_policy ORDER BY scope_key',
+        'SELECT scope_key FROM memories UNION SELECT scope_key FROM organization ORDER BY scope_key',
       )
       .all()
       .map((row) => row.scope_key)
@@ -658,5 +669,40 @@ export class MemoryDatabase {
       AND (? OR archived_at IS NULL) ORDER BY scope_key, updated_at DESC`,
       )
       .all(+includeDeleted, +includeArchived)
+  }
+
+  createWebSession({ tokenHash, tokenFp, remember = true, now = Date.now(), ttlMs }) {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM web_sessions WHERE expires_at <= ? OR token_fp != ?').run(now, tokenFp)
+      this.db
+        .prepare(
+          'INSERT OR REPLACE INTO web_sessions(token_hash, token_fp, remember, created_at, expires_at) VALUES(?, ?, ?, ?, ?)',
+        )
+        .run(tokenHash, tokenFp, remember ? 1 : 0, now, now + ttlMs)
+      this.db
+        .prepare(
+          `DELETE FROM web_sessions WHERE token_hash IN (
+            SELECT token_hash FROM web_sessions ORDER BY created_at DESC LIMIT -1 OFFSET 100
+          )`,
+        )
+        .run()
+    })
+  }
+
+  hasValidWebSession(tokenHash, tokenFp, now = Date.now()) {
+    const row = this.db
+      .prepare('SELECT token_fp, expires_at FROM web_sessions WHERE token_hash = ?')
+      .get(tokenHash)
+    if (!row) return false
+    if (row.expires_at <= now || row.token_fp !== tokenFp) {
+      this.db.prepare('DELETE FROM web_sessions WHERE token_hash = ?').run(tokenHash)
+      return false
+    }
+    return true
+  }
+
+  deleteWebSession(tokenHash) {
+    if (!tokenHash) return
+    this.db.prepare('DELETE FROM web_sessions WHERE token_hash = ?').run(tokenHash)
   }
 }

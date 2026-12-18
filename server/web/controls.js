@@ -131,13 +131,28 @@ export function controls(ctx, data, action, explain) {
   const labels = { embedding: 'Embedding', rerank: 'Rerank', decision: 'Decision', chat: 'Chat' }
   const guides = featureGuide(tr)
   const privacyText = tr(
-    '仅处理本范围获准的活跃记忆，跳过受保护、归档、已删除和识别出的敏感内容。搜索词也可能含隐私，过滤可能漏检。不会自动读取整段对话。',
-    'Only authorized active memories in this scope are eligible. Protected, archived, deleted and detected sensitive content are skipped. Queries can contain private data and filtering can miss it. No automatic access to entire conversations.',
+    '作用于全部范围（全局、所有项目与机器人）的活跃记忆，跳过受保护、归档、已删除和识别出的敏感内容。搜索词也可能含隐私，过滤可能漏检。不会自动读取整段对话。',
+    'Applies to active memories across all scopes (global, projects and bots). Protected, archived, deleted and detected sensitive content are skipped. Queries can contain private data and filtering can miss it. No automatic access to entire conversations.',
   )
   const rateNote = tr(
     '次数按首轮计算，失败重试可能增加用量。',
     'Counts are for the first attempt. Retries may add calls.',
   )
+  const skippedLabel = (c) => {
+    const prot = c?.protected || 0
+    const sens = c?.sensitive || 0
+    const total = c?.skipped ?? prot + sens
+    if (!total) return ''
+    const parts = []
+    if (sens) parts.push(tr('敏感过滤 ', 'sensitive ') + sens)
+    if (prot) parts.push(tr('受保护 ', 'protected ') + prot)
+    return (
+      tr('已跳过 ', 'Skipped ') +
+      total +
+      tr(' 条', '') +
+      (parts.length ? tr('（', ' (') + parts.join(' / ') + tr('）', ')') : '')
+    )
+  }
   const guidance = (parent, guide) => {
     const dl = add(parent, 'dl', '')
     dl.className = 'ai-guide'
@@ -160,17 +175,11 @@ export function controls(ctx, data, action, explain) {
     const b = button(nav, title, () => selectTab(id))
     b.setAttribute('aria-current', String(tab === id))
   }
-  const badge = (parent, txt, active = false) => {
+  const badge = (parent, txt, variant = false) => {
     const node = add(parent, 'span', txt)
-    node.className = active ? 'ai-tag active' : 'ai-tag'
+    node.className = variant === 'warn' ? 'ai-tag warn' : variant ? 'ai-tag active' : 'ai-tag'
     return node
   }
-  const scope =
-    key === 'global'
-      ? tr('全局记忆层', 'Global memory')
-      : key.startsWith('project:')
-        ? tr('项目 · ', 'Project · ') + key.slice(8)
-        : tr('机器人 · ', 'Bot · ') + key.slice(4)
   if (data.configLocked)
     add(
       panel,
@@ -189,15 +198,19 @@ export function controls(ctx, data, action, explain) {
         'Disable legacy EMBEDDING_MODE on the server first.',
       ),
     ).className = 'signal'
-  if (policy.changed || selected.length > enabled.length)
+  if (policy.changed || selected.length > enabled.length) {
+    const warn = group(panel, 'signal signal-row')
     add(
-      panel,
-      'div',
+      warn,
+      'span',
       tr(
         '模型连接或自动处理方式已变化。请核对功能并重新授权，确认前暂停相关调用。',
         'Connection or requirement changed. Review permissions to resume affected features.',
       ),
-    ).className = 'signal'
+    )
+    if (tab !== 'features' && selectTab)
+      button(warn, tr('前往功能开关 →', 'Go to Features →'), () => selectTab('features'))
+  }
   if (paused)
     add(
       panel,
@@ -221,8 +234,8 @@ export function controls(ctx, data, action, explain) {
       intro,
       'time',
       tr(
-        '每个功能可独立设置服务地址、API Key 和模型，所有范围共用对应连接。保存连接后仍需在各范围开启功能。测试仅发送虚构示例，每次计 1 次调用。',
-        'Each feature has its own URL, API key and model shared across scopes. Enable it per scope after saving. Each connection test sends a fictional example and uses one call.',
+        '每个功能可独立设置服务地址、API Key 和模型，全站统一使用。保存连接后在「功能开关」切为云端智能即可对全部范围生效。测试仅发送虚构示例，每次计 1 次调用。',
+        'Each feature has its own URL, API key and model shared across the server. Switch to Cloud mode under Features to apply to every scope. Each connection test sends a fictional example and uses one call.',
       ),
     )
     const box = add(panel, 'article', '')
@@ -281,7 +294,7 @@ export function controls(ctx, data, action, explain) {
       }
       const limit = input(
         fields,
-        tr('每范围每日调用上限', 'Calls per scope / day'),
+        tr('全站每日调用上限', 'Daily site limit'),
         'number',
         m.limit,
         { min: 1, max: data.limit, required: true },
@@ -339,7 +352,16 @@ export function controls(ctx, data, action, explain) {
       const change = (reset) => {
         if (!reset && ![url, id, limit, secret].every((f) => f.reportValidity())) return
         if (!reset) {
-          const endpoint = new URL(url.value)
+          let endpoint
+          try {
+            endpoint = new URL(url.value.trim())
+          } catch {
+            result.textContent = tr(
+              '请检查 HTTPS 地址和模型 ID。密钥只能填写在 API Key 一栏。',
+              'Check the HTTPS URL and model ID. Enter credentials only in the API key field.',
+            )
+            return
+          }
           if (
             endpoint.protocol !== 'https:' ||
             endpoint.username ||
@@ -371,7 +393,7 @@ export function controls(ctx, data, action, explain) {
             '\n' +
             url.value +
             '\n' +
-            tr('每范围每日上限 ', 'Daily limit per scope ') +
+            tr('全站每日上限 ', 'Daily site limit ') +
             limit.valueAsNumber +
             tr(' 次', ' calls') +
             ' · ' +
@@ -385,8 +407,8 @@ export function controls(ctx, data, action, explain) {
           text +
             '\n' +
             tr(
-              '修改地址或模型后，使用该模型的范围需重新授权。此次操作不发送测试请求。',
-              'Changing the endpoint or model requires renewed consent for affected scopes. No test calls will be made.',
+              '修改地址或模型后，若全站已启用该模型需重新授权。此次操作不发送测试请求。',
+              'Changing the endpoint or model requires renewed consent if enabled. No test calls will be made.',
             ),
           async () => {
             const params = reset
@@ -406,8 +428,8 @@ export function controls(ctx, data, action, explain) {
             })
             await refresh(
               tr(
-                '连接已更新。请在功能开关中核对当前范围。',
-                'Connection updated. Review your scope under Features.',
+                '连接已更新。请在功能开关中核对全站模式。',
+                'Connection updated. Review the site mode under Features.',
               ),
             )
           },
@@ -416,8 +438,22 @@ export function controls(ctx, data, action, explain) {
       }
       const save = button(tools, tr('保存连接', 'Save connection'), () => change(false), true)
       save.disabled = data.configLocked || !data.limit
+      let probe = null
+      const syncDirty = () => {
+        if (!probe) return
+        const dirty =
+          url.value.trim() !== (m.url || '') ||
+          id.value.trim() !== (m.model || '') ||
+          limit.valueAsNumber !== m.limit ||
+          Boolean(secret.value.trim()) ||
+          Boolean(reuse?.checked) !== Boolean(m.usesEmbedding)
+        probe.disabled = dirty
+        probe.title = dirty
+          ? tr('当前表单有未保存修改，请先点击「保存连接」后再测试', 'Save changes before testing')
+          : ''
+      }
       if (m.ready && !legacy) {
-        const probe = button(tools, tr('测试已保存连接', 'Test saved connection'), () =>
+        probe = button(tools, tr('测试已保存连接', 'Test saved connection'), () =>
           run(async () => {
             probe.disabled = true
             result.textContent = tr('正在测试…', 'Testing…')
@@ -429,11 +465,14 @@ export function controls(ctx, data, action, explain) {
               state.lastChild.textContent = result.textContent
               state.lastChild.classList.toggle('active', res.ok)
             } finally {
-              probe.disabled = false
+              syncDirty()
               if (result.textContent === tr('正在测试…', 'Testing…')) result.textContent = ''
             }
           }),
         )
+        for (const field of [url, id, limit, secret]) field.addEventListener('input', syncDirty)
+        if (reuse) reuse.addEventListener('change', syncDirty)
+        syncDirty()
       }
       if (m.overridden) button(tools, tr('恢复环境配置', 'Restore defaults'), () => change(true))
       card.open = ctx.openConnection
@@ -445,6 +484,157 @@ export function controls(ctx, data, action, explain) {
     return {}
   }
   if (tab === 'features') {
+    let banner = null
+    let drawBanner = () => {}
+    if (enabled.includes('embedding') && !policy.changed && !legacy && !data.configLocked) {
+      banner = group(panel, 'ai-backfill-banner')
+      const copy = group(banner, 'ai-backfill-copy')
+      const bannerTitle = add(copy, 'b', '')
+      const bannerText = add(copy, 'time', '')
+      const bannerBtn = button(
+        banner,
+        tr('一键索引全部旧数据', 'Index all old memories'),
+        () =>
+          run(async () => {
+            bannerBtn.disabled = true
+            try {
+              const fresh = await call('status', { estimate: true })
+              const est = fresh.backfillEstimate
+              if (!est || !est.waiting) {
+                await refresh(
+                  est?.pending
+                    ? tr(
+                        '待补建的旧记忆已在后台队列中，请等待自动完成。',
+                        'Remaining old memories are already queued in the background.',
+                      )
+                    : tr(
+                        '全库符合条件的记忆均已建立语义索引。',
+                        'All eligible memories are already indexed.',
+                      ),
+                )
+                return
+              }
+              const emb = fresh.models.find((m) => m.role === 'embedding')
+              const used = fresh.usage.find((u) => u.role === 'embedding')?.calls || 0
+              const remaining = Math.max(0, (emb?.limit || 0) - used)
+              const fmt = (n) => n.toLocaleString('en-US')
+              const skipped = skippedLabel(fresh.counts)
+              const transfer = featureGuide(tr, ['embedding']).embedding.data
+              const lines = [
+                tr('全部范围（全局、所有项目与机器人）', 'All scopes (global, projects & bots)'),
+                tr('本次将补建旧记忆 ', 'Old memories to index now: ') +
+                  fmt(est.waiting) +
+                  tr(' 条（需调用 Embedding ', ' (Embedding calls: ') +
+                  fmt(est.waitingEmbedding) +
+                  tr(' 次，可复用已有向量 ', ', reusable cached vectors: ') +
+                  fmt(est.reusable) +
+                  tr(' 条），预估约 ', '), about ') +
+                  fmt(est.waitingEmbeddingInput) +
+                  tr(' 输入 Token。', ' input tokens.') +
+                  (est.pending
+                    ? tr('（另有 ', ' (') + fmt(est.pending) + tr(' 条已在后台队列中）', ' already queued)')
+                    : '') +
+                  (skipped ? tr(' ', ' ') + skipped + tr('。', '.') : ''),
+                'Embedding · ' + (emb?.model || '') + '\n' + (emb?.url || '') + '\n' + transfer,
+                tr('今日全站剩余额度 ', 'Remaining site quota today: ') +
+                  fmt(remaining) +
+                  ' / ' +
+                  fmt(emb?.limit || 0) +
+                  tr(' 次。', ' calls.'),
+                tr(
+                  '仅补齐缺失的语义向量索引，不影响已有自动优化记录，也不会额外触发 Decision / Chat。跳过受保护、归档、已删除和识别出的敏感内容。',
+                  'Only fills missing semantic vector indexes. Existing optimizations stay intact and no extra Decision/Chat jobs are queued. Protected, archived, deleted and detected sensitive content are skipped.',
+                ),
+                fresh.policy.paused
+                  ? tr(
+                      '注意：当前后台任务已暂停，确认后请到「优化记录与用量」点击「继续后台任务」开始处理。',
+                      'Note: background queue is paused. Resume it under Activity & usage to start indexing.',
+                    )
+                  : '',
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+              ask(
+                tr('一键索引全部旧数据', 'Index all old memories'),
+                lines,
+                async () => {
+                  const res = await call('backfillVectors', {
+                    revision: fresh.policy.revision,
+                    proof: fresh.proof,
+                    siteWide: true,
+                  })
+                  await refresh(
+                    res.queued
+                      ? tr('已将 ', 'Queued ') +
+                          res.queued +
+                          tr(' 条旧记忆加入后台语义索引队列', ' old memories for semantic indexing') +
+                          (res.reused ? tr('，复用 ', ', reused ') + res.reused + tr(' 条已有向量。', ' cached vectors.') : tr('。', '.'))
+                      : res.reused && !res.alreadyPending
+                        ? tr('已复用 ', 'Reused ') +
+                            res.reused +
+                            tr(' 条已有向量，全库语义索引已就绪。', ' cached vectors; semantic index is ready.')
+                        : res.alreadyPending
+                          ? tr(
+                              '相关旧记忆已在后台语义索引队列中，等待处理完成。',
+                              'Remaining old memories are already queued for semantic indexing.',
+                            )
+                          : tr('全库符合条件的记忆均已建立语义索引。', 'All eligible memories are already indexed.'),
+                  )
+                },
+                true,
+              )
+            } finally {
+              if (bannerBtn.isConnected) bannerBtn.disabled = false
+            }
+          }),
+        true,
+      )
+      drawBanner = (state) => {
+        const c = state.counts
+        const unindexed = c.unindexed || 0
+        const pending = c.unindexedPending || 0
+        const failed = c.unindexedFailed || 0
+        const waiting = c.unindexedWaiting ?? Math.max(0, unindexed - pending)
+        const skipped = skippedLabel(c)
+        banner.hidden = !unindexed
+        if (!unindexed) return
+        if (waiting > 0) {
+          bannerTitle.textContent = failed
+            ? tr('全库有旧记忆待索引（含失败任务）', 'Old memories waiting (includes failed jobs)')
+            : tr('全库有旧记忆尚未建语义索引', 'Old memories not indexed yet')
+          bannerText.textContent =
+            tr('全库活跃 ', 'All scopes: ') +
+            c.total +
+            tr(' 条，已索引 ', ' active, ') +
+            c.indexed +
+            tr(' 条，还有 ', ' indexed, ') +
+            waiting +
+            tr(
+              ' 条符合条件的旧记忆待索引',
+              ' eligible old memories waiting',
+            ) +
+            (failed ? tr('（含 ', ' (including ') + failed + tr(' 条此前失败）', ' failed)') : '') +
+            (pending ? tr('，另有 ', '; ') + pending + tr(' 条后台索引中', ' indexing') : '') +
+            (skipped ? tr('，', '; ') + skipped : '') +
+            tr('。后续新增与修改会自动索引。', '. New or edited memories index automatically.')
+          bannerBtn.hidden = false
+        } else {
+          bannerTitle.textContent = tr('全库语义索引进行中', 'Indexing all old memories')
+          bannerText.textContent =
+            tr('已索引 ', 'Indexed ') +
+            c.indexed +
+            ' / ' +
+            c.total +
+            tr(' 条，队列剩余 ', ' · ') +
+            pending +
+            tr(' 条', ' remaining') +
+            (skipped ? tr('，', ' · ') + skipped : '') +
+            tr('，关闭页面也会继续运行。', '. Continues in the background.')
+          bannerBtn.hidden = true
+        }
+      }
+      drawBanner(data)
+    }
     const layout = group(panel, 'ai-layout')
     const left = add(layout, 'article', '')
     const heading = group(left, 'row')
@@ -455,8 +645,10 @@ export function controls(ctx, data, action, explain) {
         ? tr('旧版向量', 'Legacy')
         : enabled.length
           ? tr('当前 · 云端智能', 'Active · Cloud')
-          : tr('当前 · 基础模式', 'Active · Basic'),
-      true,
+          : policy.changed && selected.length
+            ? tr('待重新确认', 'Needs approval')
+            : tr('当前 · 基础模式', 'Active · Basic'),
+      policy.changed && selected.length && !enabled.length ? 'warn' : true,
     )
     const modes = group(left, 'ai-modes')
     let cloud = !!selected.length
@@ -513,16 +705,77 @@ export function controls(ctx, data, action, explain) {
     const right = add(layout, 'article', '')
     right.className = 'ai-summary'
     add(right, 'h2', tr('生效范围', 'Applies to'))
-    add(right, 'strong', scope)
+    add(right, 'strong', tr('全部范围（全局、所有项目与机器人）', 'All scopes (global, projects & bots)'))
     const notes = add(right, 'ul', '')
     const backfill = input(
       right,
-      tr('包含符合条件的历史记忆', 'Include eligible history'),
+      tr('包含符合条件的历史记忆（全部范围）', 'Include eligible history (all scopes)'),
       'checkbox',
       false,
     )
     const info = add(right, 'time', '')
-    let estimating = false
+    let estimateGen = 0
+    let estimateSnapshot = null
+    let pollSeq = 0
+    const snapshotKey = (state) =>
+      JSON.stringify([
+        state?.counts?.total ?? 0,
+        state?.counts?.indexed ?? 0,
+        state?.counts?.protected ?? 0,
+        state?.counts?.sensitive ?? 0,
+        state?.counts?.unindexed ?? 0,
+        state?.counts?.unindexedPending ?? 0,
+        state?.counts?.unindexedFailed ?? 0,
+        ...[...(state?.usage || [])]
+          .sort((a, b) => a.role.localeCompare(b.role))
+          .map((u) => [u.role, u.calls]),
+      ])
+    let liveKey = snapshotKey(data)
+    const fetchEstimate = (silent = false) => {
+      if (!backfill.checked) return
+      const gen = ++estimateGen
+      const startPollSeq = pollSeq
+      sync()
+      const invoke = silent && ctx.poll ? ctx.poll : call
+      const task = async () => {
+        try {
+          const fresh = await invoke('status', { estimate: true })
+          if (!right.isConnected || !backfill.checked || gen !== estimateGen) return
+          const freshKey = snapshotKey(fresh)
+          if (pollSeq !== startPollSeq && freshKey !== liveKey) {
+            data.backfillEstimate = null
+            estimateSnapshot = null
+            fetchEstimate(true)
+            return
+          }
+          if (fresh.proof !== data.proof || !fresh.backfillEstimate) {
+            data.backfillEstimate = null
+            estimateSnapshot = null
+            if (!silent) throw new Error('409')
+            return
+          }
+          data.backfillEstimate = fresh.backfillEstimate
+          data.counts = fresh.counts
+          data.usage = fresh.usage
+          liveKey = freshKey
+          estimateSnapshot = {
+            counts: fresh.counts,
+            key: freshKey,
+          }
+        } catch (err) {
+          if (!silent) throw err
+        } finally {
+          if (gen === estimateGen) {
+            if (right.isConnected) {
+              if (!data.backfillEstimate) backfill.checked = false
+              sync()
+            }
+          }
+        }
+      }
+      if (silent) task()
+      else run(task)
+    }
     const preview = usagePreview(ctx, right, data, labels)
     const privacy = add(right, 'time', privacyText)
     const chosen = () =>
@@ -547,7 +800,7 @@ export function controls(ctx, data, action, explain) {
                   transfer[r].data,
                   preview.forRole(r) +
                     ' ' +
-                    tr('每范围每日上限 ', 'Daily scope limit ') +
+                    tr('全站每日上限 ', 'Daily site limit ') +
                     model[r].limit +
                     tr(' 次。', ' calls.'),
                 ].join('\n'),
@@ -563,13 +816,14 @@ export function controls(ctx, data, action, explain) {
               .filter(Boolean)
               .join('\n\n')
           : tr(
-              '停止请求，撤下自动优化，清除本范围的授权、任务与未采纳建议。保留已确认的变更和本地向量，已发送的数据无法撤回。',
-              'Stop requests and remove automatic optimizations, grants, tasks and pending suggestions. Keep accepted changes and cached vectors. Sent data cannot be recalled.',
+              '停止全站模型请求，撤下自动优化，清除全站授权、任务与未采纳建议。保留已确认的变更和本地向量，已发送的数据无法撤回。',
+              'Stop all cloud requests and remove automatic optimizations, grants, tasks and pending suggestions across every scope. Keep accepted changes and cached vectors. Sent data cannot be recalled.',
             )
         ask(
           cloud ? tr('确认允许外发', 'Allow sending data') : tr('切回基础模式', 'Switch to basic'),
           message,
-          action('configure', { roles, proof: data.proof, backfill: fill }),
+          action('configure', { roles, proof: data.proof, backfill: fill, siteWide: true }),
+          true,
         )
       },
       true,
@@ -581,10 +835,10 @@ export function controls(ctx, data, action, explain) {
         s.disabled = !cloud || !model.embedding.ready
         s.checked = cloud && picks.has(r)
       }
-      backfill.parentNode.hidden = !cloud || !counts.total
+      backfill.parentNode.hidden = !cloud || !data.counts.total
       notes.replaceChildren()
       const roles = chosen()
-      preview.update(roles, cloud && backfill.checked && !!data.backfillEstimate)
+      preview.update(roles, cloud && backfill.checked && !!data.backfillEstimate && !!estimateSnapshot)
       const note = (msg) => add(notes, 'li', msg)
       if (!cloud) {
         note(tr('搜索和整理都在本服务内完成。', 'Search and organization stay on this server.'))
@@ -634,15 +888,22 @@ export function controls(ctx, data, action, explain) {
         roles.some((r) => !selected.includes(r)) ||
         policy.changed
       info.textContent = !cloud
-        ? tr('切换模式只影响当前范围。', 'Only this scope changes.')
+        ? tr(
+            '切换模式对全部范围（全局、所有项目与机器人）统一生效，无法按范围单独设置。',
+            'Mode applies uniformly to every scope (global, projects and bots). Per-scope overrides are disabled.',
+          )
         : backfill.checked
-          ? !data.backfillEstimate
-            ? tr('正在本地统计可补建的记忆…', 'Estimating eligible history locally…')
-            : tr('本范围共 ', 'Total ') +
-              counts.total +
+          ? !data.backfillEstimate || !estimateSnapshot
+            ? tr('正在本地统计全库可补建的记忆…', 'Estimating eligible history across all scopes…')
+            : tr('全库共 ', 'All scopes total ') +
+              estimateSnapshot.counts.total +
               tr(' 条，符合条件 ', ' · eligible ') +
               data.backfillEstimate.eligible +
-              tr(' 条，可复用向量 ', ' · reusable vectors ') +
+              tr(' 条', '') +
+              (skippedLabel(estimateSnapshot.counts)
+                ? tr('，', ' · ') + skippedLabel(estimateSnapshot.counts)
+                : '') +
+              tr('，可复用向量 ', ' · reusable vectors ') +
               (data.backfillEstimate.eligible - data.backfillEstimate.embedding) +
               tr(' 条。重新授权并重建任务。', ' · renew access and rebuild jobs.')
           : policy.changed
@@ -651,8 +912,8 @@ export function controls(ctx, data, action, explain) {
                 'Renewing resets tasks and suggestions. Without backfill only new or edited memories are covered.',
               )
             : tr(
-                '新开的功能仅处理之后新增或修改的记忆。',
-                'New features apply to new or edited memories only.',
+                '全部范围（含后续新增项目与机器人）统一生效；未勾选历史时仅自动处理之后新增或修改的记忆。',
+                'Applies to all scopes including future projects and bots. Without backfill only new or edited memories are covered.',
               )
       privacy.hidden = !cloud
       save.disabled =
@@ -660,60 +921,76 @@ export function controls(ctx, data, action, explain) {
           (!model.embedding.ready ||
             legacy ||
             data.configLocked ||
-            (backfill.checked && !data.backfillEstimate))) ||
+            (backfill.checked && (!data.backfillEstimate || !estimateSnapshot)))) ||
         (!changed && !(cloud && backfill.checked))
       save.textContent =
         cloud && backfill.checked
           ? tr('确认授权并补建', 'Enable and backfill')
-          : cloud && changed
-            ? tr('保存并自动优化', 'Save & automate')
-            : tr('保存设置', 'Save settings')
+          : cloud && policy.changed
+            ? tr('重新确认授权', 'Review & re-authorize')
+            : cloud && !enabled.length
+              ? tr('启用云端智能', 'Enable Cloud mode')
+              : !cloud && changed
+                ? tr('切回基础模式', 'Switch to Basic')
+                : tr('保存设置', 'Save settings')
     }
-    if (enabled.includes('decision') || enabled.includes('chat')) {
+    if (enabled.length) {
       const live = group(right, 'ai-live')
       const line = add(live, 'time', '')
       line.setAttribute('role', 'status')
+      const hasAuto = enabled.includes('decision') || enabled.includes('chat')
       const draw = (state) => {
+        const autoCount = state.totalAutomatic ?? state.automatic ?? 0
+        const skipped = skippedLabel(state.counts)
         line.textContent =
           (state.policy.paused
             ? tr('后台已暂停', 'Paused')
             : state.queue.pending
               ? tr('后台处理中', 'Processing')
-              : tr('自动优化已开启', 'Automation on')) +
+              : tr('云端智能已开启', 'Cloud mode on')) +
           ' · ' +
-          state.automatic +
-          tr(' 项优化', ' optimizations') +
+          tr('已索引 ', 'Indexed ') +
+          state.counts.indexed +
+          ' / ' +
+          state.counts.total +
+          (skipped ? ' · ' + skipped : '') +
+          (hasAuto ? ' · ' + autoCount + tr(' 项优化', ' optimizations') : '') +
           (state.queue.pending ? ' · ' + state.queue.pending + tr(' 项待处理', ' pending') : '') +
           (state.queue.failed ? ' · ' + state.queue.failed + tr(' 项失败', ' failed') : '')
       }
       draw(data)
       watchQueue(ctx, data, live, (state) => {
+        const nextKey = snapshotKey(state)
+        const changed = nextKey !== liveKey
+        liveKey = nextKey
+        if (changed) pollSeq++
         draw(state)
+        drawBanner(state)
+        data.counts = state.counts
         data.usage = state.usage
+        if (backfill.checked && changed && estimateSnapshot) {
+          data.backfillEstimate = null
+          estimateSnapshot = null
+          fetchEstimate(true)
+          return
+        }
         sync()
       })
-      button(live, tr('查看优化记录 →', 'View activity →'), () => selectTab('usage'))
+      button(live, tr('查看用量与记录 →', 'View usage & activity →'), () => selectTab('usage'))
     }
     backfill.onchange = () => {
-      if (!backfill.checked) data.backfillEstimate = null
-      sync()
-      if (!backfill.checked || estimating || data.backfillEstimate) return
-      estimating = true
-      run(async () => {
-        try {
-          const fresh = await call('status', { estimate: true })
-          if (!right.isConnected || !backfill.checked) return
-          if (fresh.proof !== data.proof || !fresh.backfillEstimate) throw new Error('409')
-          data.backfillEstimate = fresh.backfillEstimate
-          data.usage = fresh.usage
-        } finally {
-          estimating = false
-          if (right.isConnected) {
-            if (!data.backfillEstimate) backfill.checked = false
-            sync()
-          }
-        }
-      })
+      if (!backfill.checked) {
+        estimateGen++
+        data.backfillEstimate = null
+        estimateSnapshot = null
+        sync()
+        return
+      }
+      if (data.backfillEstimate && estimateSnapshot) {
+        sync()
+        return
+      }
+      fetchEstimate(false)
     }
     sync()
     return {}
@@ -721,46 +998,60 @@ export function controls(ctx, data, action, explain) {
 
   const intro = add(panel, 'article', '')
   const head = group(intro, 'row')
-  add(head, 'h2', tr('今日用量', 'Today’s usage') + ' · ' + scope)
+  add(head, 'h2', tr('全站今日用量与队列', 'Site-wide usage & queue'))
   const tools = group(head)
   let retry
   if (enabled.length) {
     button(
       tools,
       paused ? tr('继续后台任务', 'Resume queue') : tr('暂停后台任务', 'Pause queue'),
-      () => run(action('pause', { paused: !paused })),
+      () => run(action('pause', { paused: !paused, siteWide: true })),
     )
-    retry = button(tools, tr('重试任务', 'Retry tasks'), () => run(action('retry', {})))
+    retry = button(tools, tr('重试任务', 'Retry tasks'), () =>
+      run(action('retry', { siteWide: true })),
+    )
   } else if (data.vectors)
     button(tools, tr('清理本地云端向量', 'Clear cached vectors'), () =>
       ask(
         tr('清理向量', 'Clear vectors'),
         tr(
-          '删除本范围的云端向量，保留记忆原文。',
-          'Clear this scope’s cached vectors and keep original text.',
+          '删除全库的云端向量，保留记忆原文。',
+          'Clear cached cloud vectors across all scopes and keep original text.',
         ),
-        action('clearVectors', {}),
+        action('clearVectors', { siteWide: true }),
+        true,
       ),
     )
   const metric = group(intro, 'ai-metrics')
   const details = add(intro, 'details', '')
   add(details, 'summary', tr('各模型调用、Token 与限额', 'Per-model calls, tokens and quotas'))
   const stats = group(details, 'ai-stats')
-  function updateMetrics({ counts, queue, usage, models }) {
+  function updateMetrics(state) {
+    const { counts, queue, usage, models } = state
+    const vectors = state.vectors ?? data.vectors ?? 0
+    const activeEmb = (state.policy?.enabled ?? enabled).includes('embedding')
+    const selectedEmb = (state.policy?.selected ?? selected).includes('embedding')
+    const skipped = selectedEmb ? skippedLabel(counts) : ''
+    const indexedSub = activeEmb
+      ? skipped
+      : [vectors > 0 ? tr('已缓存 ', '') + vectors + tr(' 条', ' cached') : '', skipped]
+          .filter(Boolean)
+          .join(' · ')
     if (retry) retry.hidden = !queue.retrying && !queue.failed
     metric.replaceChildren()
     stats.replaceChildren()
     const total = (f) => usage.reduce((sum, row) => sum + f(row), 0)
-    for (const [label, value] of [
-      [tr('活跃记忆', 'Active'), counts.total],
-      [tr('已索引', 'Indexed'), counts.indexed],
-      [tr('待处理 / 失败', 'Pending / failed'), queue.pending + ' / ' + queue.failed],
-      [tr('今日调用', 'Calls today'), total((r) => r.calls)],
-      [tr('今日用量 · Token', 'Tokens today'), total((r) => r.input + r.output).toLocaleString()],
+    for (const [label, value, sub] of [
+      [tr('全库活跃记忆', 'Active (all)'), counts.total, ''],
+      [tr('全库已索引', 'Indexed (all)'), counts.indexed, indexedSub],
+      [tr('待处理 / 失败', 'Pending / failed'), queue.pending + ' / ' + queue.failed, ''],
+      [tr('今日调用', 'Calls today'), total((r) => r.calls), ''],
+      [tr('今日用量 · Token', 'Tokens today'), total((r) => r.input + r.output).toLocaleString(), ''],
     ]) {
       const box = group(metric, 'ai-metric')
       add(box, 'time', label)
       add(box, 'b', value)
+      if (sub) add(box, 'span', sub).className = 'ai-sub'
     }
     for (const m of models) {
       const row = group(stats, 'row event')
@@ -796,8 +1087,8 @@ export function controls(ctx, data, action, explain) {
     intro,
     'time',
     tr(
-      '每个范围按功能单独计数，UTC 00:00 重置。失败和测试请求计入次数。Token 只统计接口回报，可能低于实际用量。仅回报总量时记入输入。',
-      'Per feature and scope. Resets at 00:00 UTC. Attempts include tests and failures. Only provider-reported tokens are counted. Unsplit totals appear as input.',
+      '全站按功能统一计数与限额，UTC 00:00 重置。失败和测试请求计入次数。Token 只统计接口回报，可能低于实际用量。仅回报总量时记入输入。',
+      'Site-wide quotas and counters per feature. Resets at 00:00 UTC. Attempts include tests and failures. Only provider-reported tokens are counted. Unsplit totals appear as input.',
     ),
   )
   return { panel, updateMetrics }
@@ -805,32 +1096,63 @@ export function controls(ctx, data, action, explain) {
 
 // Update counters without re-rendering user selections, open reviews or drafts.
 export function watchQueue(ctx, initial, root, draw) {
-  const schedule = (state) => {
+  let failures = 0
+  let staleNote = null
+  let timer = null
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+  ctx.pollSignal?.addEventListener?.('abort', clear, { once: true })
+  const fetchStatus = () =>
+    (ctx.poll ? ctx.poll('status', { light: true }) : ctx.call('status', { light: true }))
+  const schedule = (state, delayMs) => {
+    clear()
     if (
+      ctx.pollSignal?.aborted ||
       !state.queue.pending ||
       state.policy.paused ||
       state.policy.changed ||
       !state.policy.enabled.length
     )
       return
-    setTimeout(
+    timer = setTimeout(
       async () => {
-        if (!root.isConnected) return
+        timer = null
+        if (!root.isConnected || ctx.pollSignal?.aborted) return
         try {
-          const next = await ctx.call('status')
+          const next = await fetchStatus()
           if (
             !root.isConnected ||
+            ctx.pollSignal?.aborted ||
             next.policy.revision !== initial.policy.revision ||
             next.connectionRevision !== initial.connectionRevision
           )
             return
           await draw(next)
+          failures = 0
+          if (staleNote) {
+            staleNote.remove()
+            staleNote = null
+          }
           schedule(next)
-        } catch {
-          /* Leaving this view or locking the library aborts the pending read. */
+        } catch (err) {
+          if (!root.isConnected || ctx.pollSignal?.aborted) return
+          if (++failures <= 3) {
+            schedule(state, Math.min(30000, 3000 * 2 ** failures))
+          } else if (!staleNote && ctx.add && ctx.tr) {
+            staleNote = ctx.add(
+              root,
+              'time',
+              ctx.tr('实时进度刷新已暂停，请点击刷新查看最新状态。', 'Live refresh paused. Click Refresh for latest status.'),
+            )
+            staleNote.className = 'signal'
+          }
         }
       },
-      state.queue.pending === state.queue.retrying ? 30000 : 3000,
+      delayMs ?? (state.queue.pending === state.queue.retrying ? 30000 : 3000),
     )
   }
   schedule(initial)

@@ -57,6 +57,7 @@ export function loadConfig(overrides = {}) {
   const apiToken = overrides.apiToken ?? (process.env.API_TOKEN ?? '').trim()
   const allowUnauthenticated =
     overrides.allowUnauthenticated ?? process.env.ALLOW_UNAUTHENTICATED === 'true'
+  const allowProxyHttp = overrides.allowProxyHttp ?? process.env.ALLOW_PROXY_HTTP === 'true'
   const dbPath =
     overrides.dbPath ?? process.env.DB_PATH ?? path.resolve(process.cwd(), 'data/memory.db')
   const publicBaseUrl = (overrides.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? '')
@@ -81,7 +82,7 @@ export function loadConfig(overrides = {}) {
   if (!LOOPBACK.has(host)) {
     if (!apiToken || allowUnauthenticated)
       throw new Error('Non-loopback listeners require authentication')
-    if (process.env.ALLOW_PROXY_HTTP !== 'true')
+    if (!allowProxyHttp)
       throw new Error('Bind to loopback or set ALLOW_PROXY_HTTP=true behind a secure proxy')
   }
   const mode = overrides.embeddingMode ?? process.env.EMBEDDING_MODE ?? 'off'
@@ -113,6 +114,7 @@ export function loadConfig(overrides = {}) {
     apiToken,
     ai: overrides.ai ?? modelConfig(),
     allowUnauthenticated,
+    allowProxyHttp,
     dbPath,
     publicBaseUrl,
     embedding: {

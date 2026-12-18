@@ -64,8 +64,8 @@ export function usagePreview(ctx, parent, data, labels) {
       'Edit daily volumes to try a scenario. These are not quotas. Allow 200 input tokens per memory and 20 per query. Assume each eligible search reranks and each eligible entry generates a summary.',
     ),
     tr(
-      '补建按本范围实际文本长度粗估，每个非 ASCII 字符计 1 Token，每 4 个 ASCII 字符计 1 Token。重排按 8 个候选，整理最多 3 个候选，摘要最多 2 个来源，取同类平均长度。',
-      'Backfill uses local text lengths, counting roughly one token per non-ASCII character or four ASCII characters. Use 8 rerank candidates, up to 3 decision peers and up to 2 summary sources of average length.',
+      '补建按全库实际文本长度粗估，每个非 ASCII 字符计 1 Token，每 4 个 ASCII 字符计 1 Token。重排按 8 个候选，整理最多 3 个候选，摘要最多 2 个来源，取同类平均长度。',
+      'Backfill uses local text lengths across all scopes, counting roughly one token per non-ASCII character or four ASCII characters. Use 8 rerank candidates, up to 3 decision peers and up to 2 summary sources of average length.',
     ),
     tr(
       '计入估算的提示词和复核引文。Chat 每次输出约 300 Token，请求上限 1,600。配对、复用已有结果和跳过会减少调用。测试每次 1 次，手动组合另用 Chat 1 次，启用 Decision 时最多再复核 1 次。',

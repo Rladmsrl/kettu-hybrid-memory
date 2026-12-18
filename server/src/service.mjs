@@ -180,54 +180,78 @@ export class HybridMemoryService {
   }
 
   getStatus() {
-    const scopes = this.db.db
-      .prepare('SELECT scope_key FROM ai_policy')
-      .all()
-      .filter((r) => this.ai.policy(r.scope_key).enabled.includes('embedding'))
-    const cloud = scopes.length ? this.ai.pool.status('embedding') : null
+    const policy = this.ai.policy()
+    const cloudSelected = !this.embeddings?.enabled && policy.selected.includes('embedding')
+    const cloudActive = !this.embeddings?.enabled && policy.enabled.includes('embedding')
+    const cloud = cloudSelected ? this.ai.pool.status('embedding') : null
     const {
       counts,
       trashCount,
       embeddedCount: legacyCount,
     } = this.db.countsByLayer(this.embeddings?.model ?? null, this.embeddings?.dimensions ?? null)
     const total = counts.global + counts.project + counts.bot
-    const embeddedCount = cloud
+    const dims = this.ai.pool.dimensions
+    const embeddedCount = cloudActive
       ? this.db.db
           .prepare(
-            `SELECT count(*) AS n FROM memories m JOIN ai_allowed a ON m.pk=a.pk
-       WHERE embedding_model=? AND m.version=a.version AND embedding_version=m.version AND is_protected=0
-       AND archived_at IS NULL AND deleted_at IS NULL AND scope_key IN (SELECT value FROM json_each(?))`,
+            `SELECT m.pk, m.version FROM memories m JOIN ai_allowed a ON m.pk=a.pk
+       WHERE m.embedding_model=? AND m.version=a.version AND m.embedding_version=m.version
+       AND m.embedding IS NOT NULL AND length(m.embedding)>=4 AND length(m.embedding)%4=0
+       AND (? IS NULL OR length(m.embedding)=?) AND m.is_protected=0
+       AND m.archived_at IS NULL AND m.deleted_at IS NULL`,
           )
-          .get(this.ai.pool.vectorId, JSON.stringify(scopes.map((s) => s.scope_key))).n
-      : legacyCount
-    const modeLabel = cloud
-      ? `Hybrid FTS5 + Vector (${scopes.length} scopes, ${embeddedCount} embedded)`
-      : this.embeddings?.enabled
-        ? `Hybrid FTS5 + Vector (${this.embeddings.model}, ${embeddedCount}/${total} embedded)`
-        : 'FTS5 BM25 (CJK-aware)'
+          .all(this.ai.pool.vectorId, dims, dims ? dims * 4 : null)
+          .filter((r) => this.ai.eligibilityFor(r.pk, r.version).canSend).length
+      : cloudSelected
+        ? 0
+        : legacyCount
+    const embeddingState = cloudActive
+      ? cloud.state
+      : cloudSelected
+        ? policy.changed
+          ? 'needs_consent'
+          : (cloud?.state || 'unconfigured')
+        : this.embeddings?.enabled
+          ? (this.embeddings.state ?? 'untested')
+          : 'off'
+    const modeLabel = cloudActive
+      ? `Hybrid FTS5 + Vector (Cloud, ${embeddedCount}/${total} embedded)`
+      : cloudSelected
+        ? `Hybrid FTS5 + Vector (Cloud ${embeddingState})`
+        : this.embeddings?.enabled
+          ? `Hybrid FTS5 + Vector (${this.embeddings.model}, ${embeddedCount}/${total} embedded)`
+          : 'FTS5 BM25 (CJK-aware)'
     return {
       healthy: true,
       version: pkg.version,
       apiVersion: 1,
       autoPurge: Boolean(this.config.autoPurge),
-      embeddingMode: cloud ? 'remote' : (this.config.embedding?.mode ?? 'off'),
-      embeddingState: cloud
-        ? cloud.state
-        : this.embeddings?.enabled
-          ? (this.embeddings.state ?? 'untested')
-          : 'off',
+      embeddingMode: cloudSelected ? 'remote' : (this.config.embedding?.mode ?? 'off'),
+      embeddingState,
       summary: `${modeLabel} · ${total} active, ${trashCount} in trash`,
       counts,
       trashCount,
       embeddedCount,
-      ...(cloud ? { smartScopeCount: scopes.length } : {}),
-      embeddingEnabled: Boolean(cloud || this.embeddings?.enabled),
+      ...(cloudActive ? { cloudMode: true } : {}),
+      ...(cloudSelected && !cloudActive ? { cloudPending: true } : {}),
+      embeddingEnabled: Boolean(cloudSelected || this.embeddings?.enabled),
       embeddingModel: cloud?.model ?? this.embeddings?.model ?? null,
     }
   }
 
   async intelligent(action, payload) {
-    const scope = validateScope(payload?.scope)
+    const siteActions = new Set([
+      'configure',
+      'backfillVectors',
+      'connection',
+      'pause',
+      'retry',
+      'clearVectors',
+    ])
+    const scope =
+      siteActions.has(action) && payload?.scope === undefined
+        ? { layer: 'global' }
+        : validateScope(payload?.scope)
     try {
       return await this.ai.handle(action, scopeKeyOf(scope), scope, payload)
     } catch (err) {
@@ -392,6 +416,14 @@ export class HybridMemoryService {
     ) {
       return { ok: false, code: 'not_found', message: 'Memory entry not found' }
     }
+    if (mode === 'update' && payload.expectedVersion != null) {
+      if (!Number.isSafeInteger(payload.expectedVersion) || payload.expectedVersion < 1) {
+        throw new MemoryServiceError('invalid_params', 'Invalid expectedVersion')
+      }
+      if (before.version !== payload.expectedVersion) {
+        throw new MemoryServiceError('conflict', 'Memory changed, reload before retrying', 409)
+      }
+    }
     if (
       before &&
       (mode === 'create' || before.deleted_at !== null || before.archived_at !== null)
@@ -423,8 +455,14 @@ export class HybridMemoryService {
         throw new MemoryServiceError('conflict', 'Memory changed, reload before retrying', 409)
       }
 
+      const effectiveScope =
+        current && scope.layer === 'project' && !payload.scope?.projectName && current.project_name
+          ? { ...scope, projectName: current.project_name }
+          : current && scope.layer === 'bot' && !payload.scope?.botName && current.bot_name
+            ? { ...scope, botName: current.bot_name }
+            : scope
       const data = {
-        scope,
+        scope: effectiveScope,
         id,
         ...draft,
         createdAt,
@@ -457,10 +495,26 @@ export class HybridMemoryService {
 
   delete(payload) {
     const scope = validateScope(payload?.scope)
+    const scopeKey = scopeKeyOf(scope)
     const id = validateId(payload?.id)
-    const deleted = this.db.transaction(() =>
-      this.db.softDelete(scopeKeyOf(scope), id, this.now(), this.config.maxRevisionsPerEntry),
-    )
+    if (
+      payload?.expectedVersion != null &&
+      (!Number.isSafeInteger(payload.expectedVersion) || payload.expectedVersion < 1)
+    ) {
+      throw new MemoryServiceError('invalid_params', 'Invalid expectedVersion')
+    }
+    const deleted = this.db.transaction(() => {
+      if (payload?.expectedVersion != null) {
+        const current = this.db.getRow(scopeKey, id, false)
+        if (!current) {
+          throw new MemoryServiceError('not_found', 'Memory entry not found', 404)
+        }
+        if (current.version !== payload.expectedVersion) {
+          throw new MemoryServiceError('conflict', 'Memory changed, reload before retrying', 409)
+        }
+      }
+      return this.db.softDelete(scopeKey, id, this.now(), this.config.maxRevisionsPerEntry)
+    })
     return { ok: true, deleted }
   }
 

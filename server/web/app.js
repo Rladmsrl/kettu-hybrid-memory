@@ -2,21 +2,62 @@ import { dashboard, explain } from './intelligence.js'
 const el = (id) => document.getElementById(id)
 const zh = new Map(Array.from(document.querySelectorAll('[data-en]'), (n) => [n, n.textContent]))
 let english = false
+try {
+  english = localStorage.getItem('khm_lang') === 'en'
+} catch {}
 const tr = (cn, en) => (english ? en : cn)
-let token = ''
+let authenticated = false
+let requiresAuth = true
 let offset = 0
-let current
+let current = null
+let poller = null
 const limit = 12
 const date = (ms) => new Date(ms).toLocaleString()
-const scopeKey = () => el('scope').value
+let currentScope = 'global'
+const scopeKey = () => currentScope || 'global'
 let view = 'active'
 let aiTab = 'features'
 let openConnection = ''
+let lastIdentity = ''
+let lastQuery = ''
+const validViews = new Set(['active', 'review', 'archives', 'trash', 'settings', 'ai'])
+const validAiTabs = new Set(['features', 'connections', 'usage'])
+const scopeLabel = (key) =>
+  key === 'global'
+    ? tr('全局', 'Global')
+    : key.startsWith('project:')
+      ? tr('项目 · ', 'Project · ') + key.slice(8)
+      : tr('机器人 · ', 'Bot · ') + key.slice(4)
 const scope = () => {
   const key = scopeKey()
   if (key === 'global') return { layer: 'global' }
   if (key.startsWith('project:')) return { layer: 'project', projectKey: key.slice(8) }
   return { layer: 'bot', botId: key.slice(4) }
+}
+function readHash() {
+  view = 'active'
+  aiTab = 'features'
+  currentScope = 'global'
+  const raw = location.hash.replace(/^#/, '')
+  if (!raw) return
+  const params = new URLSearchParams(raw)
+  const v = params.get('view')
+  const t = params.get('tab')
+  const s = params.get('scope')
+  if (v && validViews.has(v)) view = v
+  if (t && validAiTabs.has(t)) aiTab = t
+  if (s && (s === 'global' || s.startsWith('project:') || s.startsWith('bot:'))) currentScope = s
+}
+function writeHash() {
+  if (!authenticated) return
+  const params = new URLSearchParams()
+  if (view !== 'active') params.set('view', view)
+  if (view === 'ai' && aiTab !== 'features') params.set('tab', aiTab)
+  if (currentScope !== 'global') params.set('scope', currentScope)
+  const next = params.toString() ? '#' + params.toString() : location.pathname + location.search
+  if ((params.toString() ? '#' + params.toString() : '') !== location.hash) {
+    history.replaceState(null, '', next)
+  }
 }
 function add(parent, tag, text) {
   const node = document.createElement(tag)
@@ -24,11 +65,40 @@ function add(parent, tag, text) {
   parent.append(node)
   return node
 }
+function clearError() {
+  el('error').replaceChildren()
+}
+function showError(message, actions = []) {
+  const box = el('error')
+  box.replaceChildren()
+  if (!message) return
+  add(box, 'span', message)
+  for (const act of actions) button(box, act.label, act.fn)
+  box.scrollIntoView({ block: 'nearest' })
+}
+function setBusy(busy) {
+  if (busy) el('library').setAttribute('aria-busy', 'true')
+  else el('library').removeAttribute('aria-busy')
+  el('records').inert = el('settings').inert = busy
+  el('go').disabled = busy
+}
+function enterAuthenticatedUi() {
+  authenticated = true
+  el('boot').hidden = el('login').hidden = true
+  el('library').hidden = false
+  el('lock').hidden = !requiresAuth
+  el('lock').disabled = false
+  el('lock').textContent = tr('退出登录', 'Sign out')
+}
 
-function lock() {
+function resetView(showLogin = true) {
   current?.abort()
-  token = ''
+  current = null
+  poller?.abort()
+  poller = null
+  authenticated = false
   offset = 0
+  lastIdentity = ''
   for (const key of [
     'status',
     'items',
@@ -43,57 +113,160 @@ function lock() {
   ])
     el(key).replaceChildren()
   el('query').value = el('token').value = ''
-  view = 'active'
-  aiTab = 'features'
-  openConnection = ''
+  lastQuery = ''
+  el('token').type = 'password'
+  el('toggle-token').textContent = tr('显示', 'Show')
   el('confirm').close()
   el('accept').onclick = null
-  el('library').hidden = el('lock').hidden = true
-  el('login').hidden = false
+  setBusy(false)
+  el('lock').disabled = false
+  el('lock').textContent = tr('退出登录', 'Sign out')
+  el('library').hidden = el('lock').hidden = el('boot').hidden = true
+  el('login').hidden = !showLogin
 }
 
-async function request(route, data) {
-  const signal = current.signal
+async function authRequest(route, data) {
+  const headers = { 'x-khm-session': '1' }
+  if (data !== undefined) headers['content-type'] = 'application/json'
   const res = await fetch('v1/' + route, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-    method: data ? 'POST' : 'GET',
+    signal: AbortSignal.timeout(10000),
+    method: data !== undefined ? 'POST' : 'GET',
+    credentials: 'same-origin',
     redirect: 'error',
     cache: 'no-store',
-    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-    body: JSON.stringify(data),
+    headers,
+    body: data !== undefined ? JSON.stringify(data) : undefined,
+  })
+  const body = await res.json().catch(() => null)
+  if (res.status !== 200) {
+    const error = new Error(String(res.status))
+    error.status = res.status
+    if (body?.code) error.reason = body.code
+    throw error
+  }
+  if (!body || typeof body !== 'object') {
+    const error = new Error('invalid_response')
+    error.reason = 'invalid_response'
+    throw error
+  }
+  return body
+}
+
+async function logout() {
+  current?.abort()
+  current = null
+  poller?.abort()
+  poller = null
+  authenticated = false
+  lastIdentity = ''
+  for (const key of ['status', 'items', 'details', 'settings', 'notice']) el(key).replaceChildren()
+  el('confirm').close()
+  el('accept').onclick = null
+  setBusy(false)
+  el('library').hidden = el('login').hidden = el('boot').hidden = true
+  el('lock').hidden = false
+  el('lock').disabled = true
+  el('lock').textContent = tr('退出中…', 'Signing out…')
+  clearError()
+  try {
+    const res = await authRequest('session/logout', {})
+    if (res.ok !== true) throw new Error('logout_unconfirmed')
+  } catch {
+    el('lock').disabled = false
+    el('lock').textContent = tr('退出登录', 'Sign out')
+    showError(
+      tr(
+        '未能确认服务端已注销会话，当前浏览器的登录状态可能仍有效，请重试退出登录。',
+        'Could not confirm server sign-out. Your session may still be active—please retry.',
+      ),
+      [{ label: tr('重试退出登录', 'Retry sign out'), fn: logout }],
+    )
+    return
+  }
+  view = 'active'
+  aiTab = 'features'
+  currentScope = 'global'
+  openConnection = ''
+  history.replaceState(null, '', location.pathname + location.search)
+  resetView(true)
+  el('token').focus()
+}
+
+async function request(route, data, customSignal) {
+  const signal = customSignal === null ? undefined : customSignal || current?.signal
+  const headers = { 'x-khm-session': '1' }
+  if (data !== undefined) headers['content-type'] = 'application/json'
+  const res = await fetch('v1/' + route, {
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+    method: data !== undefined ? 'POST' : 'GET',
+    credentials: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    headers,
+    body: data !== undefined ? JSON.stringify(data) : undefined,
   })
   if (!res.ok) {
+    const body = await res.json().catch(() => null)
     const error = new Error(String(res.status))
-    if (route === 'ai/connection') error.reason = (await res.json()).code
+    error.status = res.status
+    if (body?.code) error.reason = body.code
     throw error
   }
   const result = await res.json()
-  signal.throwIfAborted()
+  signal?.throwIfAborted()
   return result
 }
 
 async function run(task) {
   current?.abort()
   const controller = (current = new AbortController())
-  el('error').textContent = ''
+  clearError()
   el('notice').textContent = ''
   try {
     await task()
   } catch (err) {
     if (controller.signal.aborted) return
-    const auth = err.message === '401'
-    if (auth || el('library').hidden) lock()
-    el('error').textContent = auth
-      ? tr('令牌无效，请重新连接。', 'Invalid token. Reconnect.')
-      : err.message === '409'
-        ? tr(
-            '记录或策略已变化，或条目受保护。请刷新后重新核对。',
-            'Record or policy changed, or protected. Refresh and review again.',
-          )
-        : err.reason
+    const status = err.status || Number(err.message)
+    if (status === 401) {
+      resetView(true)
+      showError(
+        tr(
+          '登录状态已失效或令牌无效，请重新连接。',
+          'Session expired or invalid token. Please sign in again.',
+        ),
+      )
+    } else if (status === 403 && err.reason === 'auth_required') {
+      showError(
+        tr(
+          '服务端未配置 API_TOKEN，无法启用云端智能。',
+          'Configure API_TOKEN on the server before enabling Cloud mode.',
+        ),
+      )
+    } else if (status === 409) {
+      showError(
+        tr(
+          '记录或策略已变化，或条目受保护。请刷新后重新核对。',
+          'Record or policy changed, or protected. Refresh and review again.',
+        ),
+        [{ label: tr('刷新', 'Refresh'), fn: () => run(() => list(offset)) }],
+      )
+    } else if (status === 429) {
+      showError(
+        tr('请求过于频繁，请稍后再试。', 'Too many requests. Please try again shortly.'),
+        [{ label: tr('刷新', 'Refresh'), fn: () => run(() => list(offset)) }],
+      )
+    } else {
+      showError(
+        err.reason
           ? explain(tr, err.reason)
-          : tr('请求失败，请检查服务并刷新列表。', 'Request failed. Check the server and refresh.')
-    el('error').scrollIntoView({ block: 'nearest' })
+          : tr('请求失败，请检查服务并刷新列表。', 'Request failed. Check the server and refresh.'),
+        [{ label: tr('刷新', 'Refresh'), fn: () => run(() => list(offset)) }],
+      )
+    }
+  } finally {
+    if (current === controller) {
+      setBusy(false)
+    }
   }
 }
 
@@ -125,7 +298,7 @@ function input(parent, label, type, value, attrs = {}) {
 function ask(title, message, task, global = false) {
   el('confirm-title').textContent = title
   el('confirm-message').textContent =
-    (global ? tr('全站', 'Server-wide') : el('scope').selectedOptions[0].text) + ' · ' + message
+    (global ? tr('全站', 'Server-wide') : scopeLabel(scopeKey())) + ' · ' + message
   el('accept').onclick = () => {
     el('confirm').close()
     run(task)
@@ -160,12 +333,22 @@ const actionName = (key) =>
     update: tr('更新', 'Update'),
     delete: tr('删除', 'Delete'),
   })[key] ?? key
+function showNotice(message) {
+  el('notice').textContent = message
+  if (message) el('notice').scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+}
 async function refresh(message) {
   await list(offset)
-  el('notice').textContent = message
+  showNotice(message)
 }
-function record(parent, item, prefix = '') {
-  add(parent, 'h2', prefix + item.title)
+function record(parent, item, prefix = '', onEdit = null) {
+  if (onEdit) {
+    const head = group(parent, 'detail-head')
+    add(head, 'h2', prefix + item.title)
+    button(head, tr('编辑内容', 'Edit content'), onEdit)
+  } else {
+    add(parent, 'h2', prefix + item.title)
+  }
   add(
     parent,
     'time',
@@ -181,6 +364,15 @@ function record(parent, item, prefix = '') {
   if (item.description) add(parent, 'p', item.description)
   add(parent, 'pre', item.body)
   if (item.protected) add(parent, 'small', tr('已保护', 'Protected'))
+  if (item.cloudSkipped === 'sensitive')
+    add(
+      parent,
+      'p',
+      tr(
+        '当前命中敏感过滤，已跳过云端索引与自动优化。',
+        'Currently matches the sensitive filter; excluded from cloud indexing and automation.',
+      ),
+    ).className = 'signal'
   if (prefix) {
     add(
       parent,
@@ -201,10 +393,19 @@ function record(parent, item, prefix = '') {
 async function compare(ref, peer) {
   const box = el('details')
   box.replaceChildren()
-  const { kind, left, right, evidence, dismissed, canMerge, canReverse } = await manage('compare', {
-    ref,
-    peer,
-  })
+  add(box, 'p', tr('正在加载对比…', 'Loading comparison…'))
+  box.setAttribute('aria-busy', 'true')
+  let result
+  try {
+    result = await manage('compare', { ref, peer })
+  } catch (err) {
+    box.replaceChildren()
+    throw err
+  } finally {
+    box.removeAttribute('aria-busy')
+  }
+  box.replaceChildren()
+  const { kind, left, right, evidence, dismissed, canMerge, canReverse } = result
   add(box, 'small', actionName(kind))
   if (evidence) {
     const words = {
@@ -346,6 +547,32 @@ function properties(box, item) {
       },
     ),
   ).disabled = item.protected
+  const del = button(actions, tr('移入回收站', 'Move to trash'), () =>
+    ask(
+      tr('移入回收站', 'Move to trash'),
+      item.protected
+        ? item.id +
+            tr(
+              ' 已开启保护。确认仍要将其移入回收站吗？移入后将从搜索和会话上下文中移除，可随时在回收站恢复。',
+              ' is protected. Move it to Trash anyway? It will leave search and session context and can be restored from Trash.',
+            )
+        : item.id +
+            tr(
+              ' 将移入回收站并从搜索和会话上下文中移除，可随时在回收站恢复。',
+              ' will move to Trash and leave search and session context. You can restore it anytime.',
+            ),
+      async () => {
+        await request('memory/delete', {
+          scope: scope(),
+          id: item.id,
+          expectedVersion: item.ref.version,
+        })
+        lastIdentity = ''
+        await refresh(item.id + tr(' 已移入回收站，可在回收站恢复。', ' moved to Trash.'))
+      },
+    ),
+  )
+  del.className = 'danger'
   form.onsubmit = (e) => {
     e.preventDefault()
     const changes = {
@@ -357,19 +584,291 @@ function properties(box, item) {
     run(async () => {
       await manage('edit', { ref: item.ref, changes })
       await show(item)
-      el('notice').textContent = tr(
-        '属性已保存。到期归档需在整理策略中开启。',
-        'Saved. Enable expiry in Rules to archive automatically.',
+      showNotice(
+        tr(
+          '属性已保存。到期归档需在整理策略中开启。',
+          'Saved. Enable expiry in Rules to archive automatically.',
+        ),
       )
     })
   }
 }
+function countedField(parent, labelText, tag, value, limit, attrs = {}) {
+  const wrap = add(parent, 'label', '')
+  const head = group(wrap, 'field-head')
+  add(head, 'span', labelText)
+  const counter = add(head, 'time', '')
+  const field = add(wrap, tag, '')
+  field.value = value ?? ''
+  Object.assign(field, attrs)
+  const sync = () => {
+    const n = Array.from(field.value).length
+    counter.textContent = n + ' / ' + limit
+    counter.className = n > limit ? 'warn' : ''
+  }
+  field.addEventListener('input', sync)
+  sync()
+  return field
+}
+
+function openMemoryEditor({ mode, item = null }) {
+  const isEdit = mode === 'edit' && item
+  const box = el('details')
+  box.replaceChildren()
+  if (!isEdit) {
+    for (const b of el('items').children) b.setAttribute('aria-current', 'false')
+  }
+  add(
+    box,
+    'small',
+    isEdit
+      ? scopeLabel(scopeKey()) + ' · ' + item.id
+      : scopeLabel(scopeKey()),
+  )
+  add(box, 'h2', isEdit ? tr('编辑记忆内容', 'Edit memory') : tr('新建记忆', 'New memory'))
+  const form = add(box, 'form', '')
+  form.className = 'editor'
+  const errBox = add(form, 'div', '')
+  errBox.className = 'form-error'
+  errBox.setAttribute('role', 'alert')
+
+  const title = countedField(form, tr('标题', 'Title'), 'input', isEdit ? item.title : '', 80, {
+    type: 'text',
+    required: true,
+    maxLength: 80,
+    placeholder: tr('简短明确的记忆标题', 'Short clear title'),
+  })
+  const desc = countedField(
+    form,
+    tr('摘要描述（可选）', 'Description (optional)'),
+    'input',
+    isEdit ? item.description || '' : '',
+    200,
+    {
+      type: 'text',
+      maxLength: 200,
+      placeholder: tr(
+        '一句话概括，便于会话启动时快速识别',
+        'One-line summary for session context',
+      ),
+    },
+  )
+  const body = countedField(form, tr('正文', 'Body'), 'textarea', isEdit ? item.body || '' : '', 8000, {
+    rows: 9,
+    maxLength: 8000,
+    placeholder: tr('记录详细规则、背景或适用条件…', 'Detailed rule, context or conditions…'),
+  })
+
+  let customId = null
+  if (!isEdit) {
+    const extra = add(form, 'details', '')
+    extra.className = 'optional-id'
+    add(extra, 'summary', tr('自定义 ID（可选）', 'Custom ID (optional)'))
+    customId = input(extra, tr('记忆 ID', 'Memory ID'), 'text', '', {
+      maxLength: 128,
+      placeholder: tr(
+        '留空自动生成，仅支持字母、数字及 . _ : / -',
+        'Auto-generated if blank; letters, digits and . _ : / -',
+      ),
+    })
+  } else {
+    add(
+      form,
+      'time',
+      tr(
+        '保存后自动记录新的修订版本；开启云端智能时将重新建立语义索引。',
+        'Saves a new revision; cloud semantic index updates automatically.',
+      ),
+    )
+  }
+
+  const actions = group(form)
+  const submitBtn = add(
+    actions,
+    'button',
+    isEdit ? tr('保存修改', 'Save changes') : tr('创建记忆', 'Create memory'),
+  )
+  submitBtn.className = 'primary'
+  const cancelBtn = button(actions, tr('取消', 'Cancel'), () => {
+    if (isEdit) run(() => show(item))
+    else run(() => list(offset))
+  })
+
+  const showFormError = (msg, retryFn = null) => {
+    errBox.replaceChildren()
+    if (!msg) return
+    add(errBox, 'span', msg)
+    if (retryFn) {
+      const wrap = group(errBox)
+      button(wrap, tr('刷新最新内容', 'Reload latest'), retryFn)
+    }
+    errBox.scrollIntoView({ block: 'nearest' })
+  }
+
+  form.onsubmit = async (e) => {
+    e.preventDefault()
+    showFormError('')
+    const titleVal = title.value.trim()
+    const descVal = desc.value
+    const bodyVal = body.value
+    const idVal = customId ? customId.value.trim() : ''
+    if (!titleVal) {
+      showFormError(tr('请填写标题。', 'Title is required.'))
+      title.focus()
+      return
+    }
+    if (Array.from(titleVal).length > 80) {
+      showFormError(tr('标题最多 80 个字符。', 'Title must be at most 80 characters.'))
+      title.focus()
+      return
+    }
+    if (Array.from(descVal).length > 200) {
+      showFormError(tr('摘要描述最多 200 个字符。', 'Description must be at most 200 characters.'))
+      desc.focus()
+      return
+    }
+    if (Array.from(bodyVal).length > 8000) {
+      showFormError(tr('正文最多 8000 个字符。', 'Body must be at most 8000 characters.'))
+      body.focus()
+      return
+    }
+    if (idVal && !/^[A-Za-z0-9._:/-]{1,128}$/.test(idVal)) {
+      showFormError(
+        tr(
+          '自定义 ID 仅支持 1–128 位英文字母、数字及 . _ : / -。',
+          'Custom ID must be 1–128 characters using letters, digits and . _ : / -.',
+        ),
+      )
+      customId.focus()
+      return
+    }
+
+    current?.abort()
+    const controller = (current = new AbortController())
+    submitBtn.disabled = cancelBtn.disabled = true
+    submitBtn.textContent = tr('保存中…', 'Saving…')
+    clearError()
+    try {
+      const draft = { title: titleVal, description: descVal, body: bodyVal }
+      const res = isEdit
+        ? await request(
+            'memory/update',
+            { scope: scope(), id: item.id, expectedVersion: item.ref.version, draft },
+            controller.signal,
+          )
+        : await request(
+            'memory/create',
+            { scope: scope(), ...(idVal ? { id: idVal } : {}), draft },
+            controller.signal,
+          )
+      if (!res.ok || !res.entry) throw new Error('save_failed')
+      if (!isEdit) {
+        el('query').value = ''
+        lastQuery = ''
+      }
+      lastIdentity = ''
+      await run(async () => {
+        await list(isEdit && el('query').value ? offset : 0, { selectId: res.entry.id })
+        showNotice(
+          isEdit
+            ? tr('已保存修改：', 'Saved changes: ') + res.entry.id
+            : tr('已创建记忆：', 'Created memory: ') + res.entry.id,
+        )
+      })
+    } catch (err) {
+      if (controller.signal.aborted) return
+      const status = err.status || Number(err.message)
+      if (status === 401) {
+        resetView(true)
+        showError(
+          tr(
+            '登录状态已失效或令牌无效，请重新连接。',
+            'Session expired or invalid token. Please sign in again.',
+          ),
+        )
+        return
+      }
+      if (status === 409 && err.reason === 'duplicate') {
+        showFormError(
+          tr(
+            '该 ID 已存在于活跃记忆、归档或回收站中，请换一个 ID 或留空自动生成。',
+            'This ID already exists in active memory, archive or trash. Choose another or leave blank.',
+          ),
+        )
+        customId?.focus()
+      } else if (status === 409) {
+        showFormError(
+          tr(
+            '这条记忆在编辑期间已被其他操作修改，请先刷新核对最新内容再保存。',
+            'This memory changed elsewhere. Reload the latest version before saving.',
+          ),
+          () => run(() => show(item)),
+        )
+      } else if (status === 404) {
+        showFormError(
+          tr(
+            '该记忆已不存在或已被归档/删除，请刷新列表。',
+            'This memory is no longer active. Refresh the list.',
+          ),
+          () => run(() => list(offset)),
+        )
+      } else if (status === 400) {
+        showFormError(
+          tr(
+            '内容格式或长度不符合要求，请核对后重试。',
+            'Invalid content format or length. Check your inputs and try again.',
+          ),
+        )
+      } else if (status === 429) {
+        showFormError(tr('请求过于频繁，请稍后再试。', 'Too many requests. Please try again shortly.'))
+      } else {
+        showFormError(
+          tr('保存失败，请检查服务连接后重试。', 'Save failed. Check the server and try again.'),
+        )
+      }
+    } finally {
+      if (current === controller) {
+        submitBtn.disabled = cancelBtn.disabled = false
+        submitBtn.textContent = isEdit ? tr('保存修改', 'Save changes') : tr('创建记忆', 'Create memory')
+      }
+    }
+  }
+  title.focus()
+}
+
 async function show(entry, deleted) {
   const box = el('details')
   box.replaceChildren()
+  add(box, 'p', tr('正在加载详情…', 'Loading details…'))
+  box.setAttribute('aria-busy', 'true')
   const { id } = entry
   const active = view === 'active'
-  const item = active ? (await manage('info', { id })).item : entry
+  let item, similarItems, revisions
+  try {
+    const revReq = request(
+      'revisions?' + new URLSearchParams({ scopeKey: scopeKey(), id, limit: 100 }),
+    )
+    if (active) {
+      const [infoRes, simRes, revRes] = await Promise.all([
+        manage('info', { id }),
+        request('memory/similar', { scope: scope(), id }),
+        revReq,
+      ])
+      item = infoRes.item
+      similarItems = simRes.items
+      revisions = revRes.revisions
+    } else {
+      item = entry
+      similarItems = []
+      revisions = (await revReq).revisions
+    }
+  } catch (err) {
+    box.replaceChildren()
+    throw err
+  } finally {
+    box.removeAttribute('aria-busy')
+  }
+  box.replaceChildren()
   if (!active)
     add(
       box,
@@ -380,11 +879,12 @@ async function show(entry, deleted) {
           : tr('回收站', 'Trash')
         : actionName(item.reason) + (item.mergedInto ? ' → ' + item.mergedInto : ''),
     )
-  record(box, item)
+  record(box, item, '', active ? () => openMemoryEditor({ mode: 'edit', item }) : null)
   if (!active) {
     const label = tr('恢复并保护', 'Restore and protect')
+    const actions = group(box)
     button(
-      group(box),
+      actions,
       label,
       () =>
         ask(
@@ -403,6 +903,29 @@ async function show(entry, deleted) {
         ),
       true,
     )
+    if (deleted) {
+      const purgeBtn = button(actions, tr('永久删除', 'Purge permanently'), () =>
+        ask(
+          tr('永久删除记忆', 'Permanently delete memory'),
+          id +
+            tr(
+              '「' + item.title + '」及其全部修订历史将被永久清除，此操作不可撤销。',
+              ' "' + item.title + '" and all its revision history will be permanently deleted. This cannot be undone.',
+            ),
+          async () => {
+            const res = await request('trash/purge', {
+              scopeKey: scopeKey(),
+              id,
+              trashId: deleted.trashId,
+            })
+            if (!res.ok || !res.purged) throw new Error('purge_failed')
+            lastIdentity = ''
+            await refresh(id + tr(' 已永久删除。', ' permanently deleted.'))
+          },
+        ),
+      )
+      purgeBtn.className = 'danger'
+    }
   } else {
     properties(box, item)
     if (item.members.length) {
@@ -410,10 +933,9 @@ async function show(entry, deleted) {
       for (const m of item.members)
         add(box, 'time', [m.id, m.agent, m.session, date(m.at)].filter(Boolean).join(' · '))
     }
-    const { items } = await request('memory/similar', { scope: scope(), id })
     add(box, 'h3', tr('相似项 · 点击核对', 'Similar items · compare'))
-    if (!items.length) add(box, 'time', tr('暂无相似项', 'No suggestions'))
-    for (const match of items) {
+    if (!similarItems.length) add(box, 'time', tr('暂无相似项', 'No suggestions'))
+    for (const match of similarItems) {
       const b = button(box, match.title + ' · ' + match.id, () =>
         run(() => compare(item.ref, match.ref)),
       )
@@ -432,9 +954,6 @@ async function show(entry, deleted) {
       )
     }
   }
-  const { revisions } = await request(
-    'revisions?' + new URLSearchParams({ scopeKey: scopeKey(), id, limit: 100 }),
-  )
   add(box, 'h3', tr('修订历史', 'Revisions'))
   for (const rev of revisions) {
     const row = add(box, 'details', '')
@@ -449,8 +968,9 @@ async function show(entry, deleted) {
 
 async function rules() {
   const { policy, events } = await manage('settings')
+  el('settings').replaceChildren()
   const pane = add(el('settings'), 'article', '')
-  add(pane, 'small', scopeKey())
+  add(pane, 'small', scopeLabel(scopeKey()))
   add(pane, 'h2', tr('整理策略', 'Organization rules'))
   add(
     pane,
@@ -613,14 +1133,25 @@ async function rules() {
   }
 }
 
-async function list(start) {
+async function list(start, opts = {}) {
   offset = start
+  const { selectId = null, compose = false } = opts
   const review = view === 'review',
     trash = view === 'trash',
     settings = view === 'settings' || view === 'ai'
-  for (const id of ['settings', 'items', 'details']) el(id).replaceChildren()
+  const queryText = el('query').value
+  lastQuery = queryText
+  const identity = [view, view === 'ai' ? aiTab : '', scopeKey(), start, queryText].join('|')
+  const sameIdentity = lastIdentity === identity
+  setBusy(true)
+  if (!sameIdentity) {
+    lastIdentity = ''
+    for (const id of ['settings', 'items', 'details']) el(id).replaceChildren()
+    el('count').textContent = '…'
+  }
   el('records').hidden = settings
   el('settings').hidden = !settings
+  el('create-memory').hidden = view === 'ai'
   el('organize').setAttribute('aria-pressed', String(view === 'settings'))
   el('ai').setAttribute('aria-pressed', String(view === 'ai'))
   el('library').classList.toggle('intelligence', view === 'ai')
@@ -631,13 +1162,12 @@ async function list(start) {
   for (const node of el('views').children)
     node.setAttribute('aria-current', String(node.dataset.view === view))
   el('prev').disabled = el('next').disabled = true
-  el('count').textContent = '…'
   el('query').hidden = trash || settings
   el('query').placeholder = review
     ? tr('搜索标题、ID 或冲突点', 'Title, ID or subject')
     : tr('搜索标题、正文或 ID', 'Search title, body or ID')
   el('go').textContent = trash || settings ? tr('刷新', 'Refresh') : tr('搜索', 'Search')
-  const old = scopeKey()
+  el('scope').hidden = view === 'ai'
   const [status, { scopes }] = await Promise.all([request('status'), request('scopes')])
   const count = Object.values(status.counts).reduce((sum, n) => sum + n, 0)
   el('status').textContent =
@@ -650,32 +1180,49 @@ async function list(start) {
     status.trashCount +
     (status.embeddingEnabled
       ? ' · ' +
-        (status.smartScopeCount
-          ? tr('语义检索已启用的范围数 ', 'Scopes using vectors ') + status.smartScopeCount
-          : status.embeddingMode + ' / ' + status.embeddingState)
-      : ' · FTS5') +
+        (status.cloudMode
+          ? tr('云端智能（已索引 ', 'Cloud (') +
+            status.embeddedCount +
+            ' / ' +
+            count +
+            tr('）', ' indexed)')
+          : status.cloudPending
+            ? status.embeddingState === 'needs_consent'
+              ? tr('云端待重新确认', 'Cloud needs approval')
+              : tr('云端配置异常', 'Cloud unavailable')
+            : status.embeddingMode + ' / ' + status.embeddingState)
+      : tr(' · 基础模式', ' · Basic')) +
     (status.autoPurge ? tr(' · 普通回收站已开启定期清除', ' · Ordinary trash retention on') : '')
+  const allScopes = Array.from(new Set(['global', ...scopes]))
+  if (!allScopes.includes(currentScope)) currentScope = 'global'
   el('scope').replaceChildren()
-  for (const key of new Set(['global', ...scopes, ...(old ? [old] : [])])) {
-    const name =
-      key === 'global'
-        ? tr('全局', 'Global')
-        : key.startsWith('project:')
-          ? tr('项目 · ', 'Project · ') + key.slice(8)
-          : tr('机器人 · ', 'Bot · ') + key.slice(4)
-    el('scope').add(new Option(name, key, false, key === old))
+  for (const key of allScopes) {
+    el('scope').add(new Option(scopeLabel(key), key, false, key === currentScope))
   }
-  el('library').hidden = el('lock').hidden = false
-  el('login').hidden = true
+  enterAuthenticatedUi()
+  writeHash()
+  const finalIdentity = [view, view === 'ai' ? aiTab : '', scopeKey(), start, queryText].join('|')
   if (view === 'ai') {
+    poller?.abort()
+    poller = new AbortController()
+    const pollSignal = poller.signal
     const target = scope()
-    return dashboard({
+    await dashboard({
       root: el('settings'),
       tab: aiTab,
       openConnection,
+      scopes: allScopes,
+      scopeLabel,
+      selectScope: (next) => {
+        currentScope = next
+        el('scope').value = next
+        writeHash()
+        run(() => list(0))
+      },
       selectTab: (next, role = '') => {
         aiTab = next
         openConnection = role
+        writeHash()
         run(() => list(0))
       },
       key: scopeKey(),
@@ -689,17 +1236,29 @@ async function list(start) {
       ask,
       date,
       call: (action, data = {}) => request('ai/' + action, { scope: target, ...data }),
+      poll: (action, data = {}) => request('ai/' + action, { scope: target, ...data }, pollSignal),
+      pollSignal,
       ignore: (ref, peer) => request('manage/ignore', { scope: target, ref, peer }),
     })
+    lastIdentity = finalIdentity
+    return
   }
-  if (settings) return rules()
-  const params = { query: el('query').value, offset, limit }
+  poller?.abort()
+  poller = null
+  if (settings) {
+    await rules()
+    lastIdentity = finalIdentity
+    return
+  }
+  const params = { query: queryText, offset, limit }
   const page = trash
     ? await request('trash?' + new URLSearchParams({ scopeKey: scopeKey(), offset, limit }))
     : view === 'active'
       ? await request('memory/list', { scope: scope(), ...params })
       : await manage(view, params)
   if (offset && !page.items.length) return list(0)
+  el('items').replaceChildren()
+  el('details').replaceChildren()
   el('prev').disabled = !offset
   el('next').disabled = !page.hasMore
   el('count').textContent = page.items.length
@@ -750,8 +1309,16 @@ async function list(start) {
             .join(' · '),
     )
   })
-  if (page.items.length) await select(0)
-  else
+  lastIdentity = finalIdentity
+  if (compose && view === 'active') {
+    openMemoryEditor({ mode: 'create' })
+  } else if (page.items.length) {
+    const targetIdx =
+      selectId && !review
+        ? page.items.findIndex((it) => (it.entry ?? it).id === selectId)
+        : -1
+    await select(targetIdx >= 0 ? targetIdx : 0)
+  } else {
     add(
       el('details'),
       'p',
@@ -759,12 +1326,22 @@ async function list(start) {
         ? tr('当前没有待核对的重复项或冲突。', 'No duplicates or conflicts to review.')
         : tr('当前范围内没有匹配的记录。', 'No matching records in this scope.'),
     )
+    if (view === 'active' && !queryText) {
+      button(
+        group(el('details')),
+        tr('在此范围新建记忆', 'Create memory here'),
+        () => openMemoryEditor({ mode: 'create' }),
+        true,
+      )
+    }
+  }
 }
 function switchView(next) {
   aiTab = 'features'
   openConnection = ''
   view = next
   el('query').value = ''
+  writeHash()
   run(() => list(0))
 }
 el('origin').textContent = location.origin
@@ -772,28 +1349,129 @@ function language() {
   document.documentElement.lang = tr('zh', 'en')
   for (const [node, label] of zh) node.textContent = tr(label, node.dataset.en)
   el('lang').textContent = tr('English', '中文')
+  const shown = el('token').type === 'text'
+  el('toggle-token').textContent = shown ? tr('隐藏', 'Hide') : tr('显示', 'Show')
 }
 language()
 el('lang').onclick = () => {
   english = !english
+  try {
+    localStorage.setItem('khm_lang', english ? 'en' : 'zh')
+  } catch {}
   language()
-  if (token) run(() => list(offset))
+  if (authenticated) run(() => list(offset))
 }
-el('lock').onclick = lock
-window.addEventListener('pagehide', lock)
-el('unlock').onsubmit = (e) => {
+el('toggle-token').onclick = () => {
+  const show = el('token').type === 'password'
+  el('token').type = show ? 'text' : 'password'
+  el('toggle-token').textContent = show ? tr('隐藏', 'Hide') : tr('显示', 'Show')
+}
+el('lock').onclick = logout
+el('unlock').onsubmit = async (e) => {
   e.preventDefault()
-  token = el('token').value.trim()
-  el('token').value = ''
-  run(() => list(0))
+  const rawToken = el('token').value.trim()
+  if (!rawToken) return
+  const btn = el('connect')
+  btn.disabled = true
+  btn.textContent = tr('连接中…', 'Connecting…')
+  clearError()
+  try {
+    const res = await authRequest('session/login', {
+      token: rawToken,
+      remember: el('remember').checked,
+    })
+    el('token').value = ''
+    el('token').type = 'password'
+    el('toggle-token').textContent = tr('显示', 'Show')
+    requiresAuth = res.requiresAuth !== false
+    readHash()
+    enterAuthenticatedUi()
+    await run(() => list(0))
+  } catch (err) {
+    const status = err.status || Number(err.message)
+    showError(
+      status === 401
+        ? tr('令牌无效，请核对后重试。', 'Invalid token. Check and try again.')
+        : status === 429
+          ? tr('登录尝试过多，请稍后再试。', 'Too many failed attempts. Try again later.')
+          : tr('连接失败，请检查服务是否正常。', 'Connection failed. Check the server.'),
+    )
+    el('token').focus()
+  } finally {
+    btn.disabled = false
+    btn.textContent = tr('连接服务', 'Connect')
+  }
 }
 el('filters').onsubmit = (e) => {
   e.preventDefault()
   run(() => list(0))
 }
-el('scope').onchange = () => switchView(view)
+const handleSearchClear = () => {
+  if (!el('query').value && lastQuery) {
+    lastQuery = ''
+    run(() => list(0))
+  }
+}
+el('query').onsearch = handleSearchClear
+el('query').oninput = handleSearchClear
+el('scope').onchange = () => {
+  currentScope = el('scope').value
+  el('query').value = ''
+  lastQuery = ''
+  writeHash()
+  run(() => list(0))
+}
+el('create-memory').onclick = () => {
+  if (view === 'active') {
+    openMemoryEditor({ mode: 'create' })
+    return
+  }
+  aiTab = 'features'
+  openConnection = ''
+  view = 'active'
+  el('query').value = ''
+  lastQuery = ''
+  writeHash()
+  run(() => list(0, { compose: true }))
+}
 el('ai').onclick = () => switchView(view === 'ai' ? 'active' : 'ai')
 el('organize').onclick = () => switchView(view === 'settings' ? 'active' : 'settings')
 for (const b of el('views').children) b.onclick = () => switchView(b.dataset.view)
 el('next').onclick = () => run(() => list(offset + limit))
 el('prev').onclick = () => run(() => list(Math.max(0, offset - limit)))
+window.addEventListener('hashchange', () => {
+  if (!authenticated) return
+  readHash()
+  run(() => list(0))
+})
+
+async function boot() {
+  readHash()
+  clearError()
+  const slow = setTimeout(() => {
+    if (!authenticated && el('login').hidden) el('boot').hidden = false
+  }, 150)
+  try {
+    const session = await authRequest('session')
+    clearTimeout(slow)
+    el('boot').hidden = true
+    requiresAuth = Boolean(session.requiresAuth)
+    if (session.authenticated) {
+      enterAuthenticatedUi()
+      await run(() => list(0))
+    } else {
+      resetView(true)
+    }
+  } catch {
+    clearTimeout(slow)
+    resetView(true)
+    showError(
+      tr(
+        '无法连接服务，请确认服务状态后重试。',
+        'Cannot reach server. Check service status and retry.',
+      ),
+      [{ label: tr('重试', 'Retry'), fn: boot }],
+    )
+  }
+}
+boot()

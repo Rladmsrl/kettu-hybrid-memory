@@ -1,12 +1,12 @@
-# Kettu Hybrid Memory 0.2.2
+# Kettu Hybrid Memory 0.2.3
 
 把 Kettu 的全局、项目和机器人记忆保存在自己的服务器上。默认使用基础模式，无需模型密钥，即可用中文搜索、核对冲突、查看修订历史和找回误删的记忆。需要单独安装「混合记忆」插件，要求 Kettu ≥ 0.1.77。
 
-**0.2.2 更新**　云端智能新增搜索结果重排、自动整理与评分、带引文的自动摘要。请先升级服务端，再在管理页按范围授权。查看[更新日志](CHANGELOG.md)和[模型用量说明](docs/ai-setup.md)。
+**0.2.3 更新**　云端智能改为全站统一配置与授权并新增一键索引全部旧数据；管理后台支持持久化登录态、直接新建/编辑/删除记忆与回收站永久清除，并展示敏感过滤与受保护跳过统计。查看[更新日志](CHANGELOG.md)和[模型用量说明](docs/ai-setup.md)。
 
 Self-hosted Kettu memory backend with CJK-aware FTS5, optional reciprocal rank fusion, revision history, importance ranking, conflict review, reversible merging and retention rules. Requires a separate Tier 2 plugin. [Plugin guide / 插件指南](plugin/README.md) · [Operations / 迁移与恢复](OPERATIONS.md) · [Roadmap / 规划](ROADMAP.md)
 
-[下载 0.2.2 服务端、插件和校验文件](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.2) · [升级与备份](OPERATIONS.md) · [可选的云端智能](docs/ai-setup.md)
+[下载 0.2.3 服务端、插件和校验文件](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.3) · [升级与备份](OPERATIONS.md) · [可选的云端智能](docs/ai-setup.md)
 
 ## 让 Agent 帮你部署 / Deploy with an agent
 
@@ -29,7 +29,7 @@ https://raw.githubusercontent.com/Rladmsrl/kettu-hybrid-memory/main/README.md
 
 1. **检查目标主机。** 如果已部署，报告版本和运行状态，未经确认不[升级](OPERATIONS.md)。首次安装请新建一个长期保留的目录。优先选用端口 `18787`，如已占用则换用空闲端口，保留原有服务。
 2. **根据已有环境选择一种方式。**
-   - **Node.js**　macOS 或 Linux 已有 Node.js 24+ 和 npm 时，从[发布页](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.2)下载 `kettu-hybrid-memory-0.2.2.tar.gz` 和同名 `.sha256` 文件。校验通过后解压，按下方「本机安装」启动。保持前台进程运行，验证时另开终端。
+   - **Node.js**　macOS 或 Linux 已有 Node.js 24+ 和 npm 时，从[发布页](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.3)下载 `kettu-hybrid-memory-0.2.3.tar.gz` 和同名 `.sha256` 文件。校验通过后解压，按下方「本机安装」启动。保持前台进程运行，验证时另开终端。
    - **Docker**　确认 Docker 引擎运行在目标主机上，按下方「直接使用 Docker 镜像」启动。使用独立的容器名和数据卷，检查宿主机端口映射。
 3. **限制访问。** 只在宿主机的 `127.0.0.1` 上提供服务。远程访问使用指定域名的 HTTPS 反向代理，保留 `Authorization` 请求头。令牌保存在目标主机权限为 `0600` 的 `.env` 中，不写入聊天、日志或命令行参数。
 4. **验证连接。** 确认 `GET /healthz` 返回 `200`，不带令牌访问 `GET /v1/status` 返回 `401`。在目标主机用脚本从本次部署的 `.env` 读取 `API_TOKEN`，在内存中构造 Bearer 请求头，重新请求状态接口。确认返回 `200`、`healthy: true` 和预期版本。远程部署还要通过 HTTPS 域名复测。
@@ -44,27 +44,27 @@ https://raw.githubusercontent.com/Rladmsrl/kettu-hybrid-memory/main/README.md
 Verify the matching checksum in a clean directory before extraction. Use Node 24+ on macOS or Linux. Choose a free port. The example uses 18787 to avoid an existing server on the default 8787.
 
 ```sh
-shasum -a 256 -c kettu-hybrid-memory-0.2.2.tar.gz.sha256
-mkdir khm-022
-tar -xzf kettu-hybrid-memory-0.2.2.tar.gz -C khm-022
-cd khm-022
+shasum -a 256 -c kettu-hybrid-memory-0.2.3.tar.gz.sha256
+mkdir khm-023
+tar -xzf kettu-hybrid-memory-0.2.3.tar.gz -C khm-023
+cd khm-023
 npm run deploy -- --port 18787
 ```
 
 1. 首次启动生成 32 字节随机令牌，写入私有 `.env`。用本地可信编辑器取出 API_TOKEN 的值。不要贴进聊天、URL、日志或 shell 历史。重复启动沿用原值。只初始化可用 `npm run setup -- --port 18787`。
-2. 在同机访问 [管理页](http://127.0.0.1:18787/) 并验证登录。[/healthz](http://127.0.0.1:18787/healthz) 仅检查进程。管理页登录后可选 global、project 或 bot，搜索、核对相似项、展开历史、确认恢复。页面不提供永久清除。离开时锁定。
+2. 在同机访问 [管理页](http://127.0.0.1:18787/) 并验证登录。[/healthz](http://127.0.0.1:18787/healthz) 仅检查进程。管理页支持持久化 HttpOnly 登录会话，登录后可选 global、project 或 bot，新建、编辑、搜索、核对相似项、展开历史、移入回收站、确认恢复或二次确认永久清除。公用设备离开时请点击「退出登录」。
 3. 若使用配套插件 ZIP，先校验其 .sha256，解压到独立目录，确认根目录有 plugin.json，按宿主本地插件安装流程加载。在插件设置填写服务根地址和令牌。先核对认证状态、版本与数量，再决定是否在设置的记忆页选择目标层。旧配置和数据不会自动迁移。停止前台 Node 可用 Ctrl+C。
-4. 首次接入前阅读[备份与迁移](OPERATIONS.md)。升级请用新目录和快照。0.2.1 插件可继续访问 0.2.2 服务器。新版云端智能功能需要 0.2.2 服务端，建议先升级服务端。
+4. 首次接入前阅读[备份与迁移](OPERATIONS.md)。升级请用新目录和快照。0.2.1 / 0.2.2 插件可继续访问 0.2.3 服务器。新版全站云端智能与网页会话功能需要 0.2.3 服务端，建议先升级服务端。
 
 Copy only the generated API_TOKEN value from the private .env file into the management page and Kettu settings. Open the base URL on the same device. Check status, counts and version before routing any layer in Settings › Memory. Keep the original server and plugin available through cutover. Stop foreground Node with Ctrl+C. Use a new deployment and the snapshot procedure for upgrades.
 
 ## 云端智能 / Cloud intelligence
 
-「智能设置 → 模型连接」支持为每项功能单独配置 HTTPS 地址、API Key、模型 ID 和每日调用上限。连接全站共用，授权和用量按范围计算。启用前可查看用途、发送的数据、每日预估和一次性历史补建量。试算不调用模型。[数据范围与用量示例](docs/ai-setup.md#哪些数据会发给模型)
+「智能设置 → 模型连接」支持为每项功能单独配置 HTTPS 地址、API Key、模型 ID 和全站每日调用上限。模式、连接、授权与额度全站统一生效，记忆检索与整理仍严格按范围隔离。启用前可查看用途、发送的数据、每日预估和一次性历史补建量。试算不调用模型。[数据范围与用量示例](docs/ai-setup.md#哪些数据会发给模型)
 
-基础模式无需模型。进入「智能设置 → 模型连接」配置 Embedding，再到「功能开关」按范围启用云端智能。结果重排、自动整理与评分、自动摘要可分别开启。按范围授权后，已开启的功能自动运行。变更模型地址或模型 ID 需要重新确认。原文保留，可在「优化记录与用量」中逐项撤销。保留 `EMBEDDING_MODE=off`，插件无需模型密钥。历史记忆需单独授权。[接入指南](docs/ai-setup.md)包含环境变量、限额与备份说明。旧版 0.2.1 使用[原版配置流程](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/docs/ai-setup.md)。
+基础模式无需模型。进入「智能设置 → 模型连接」配置 Embedding，再到「功能开关」全站启用云端智能。结果重排、自动整理与评分、自动摘要可分别开启。确认授权后，已开启的功能自动运行，也可通过顶部横幅「一键索引全部旧数据」补齐缺失的语义索引。变更模型地址或模型 ID 需要重新确认。原文保留，可在「优化记录与用量」中查看跳过统计并逐项撤销。保留 `EMBEDDING_MODE=off`，插件无需模型密钥。历史记忆需单独授权。[接入指南](docs/ai-setup.md)包含环境变量、限额与备份说明。旧版 0.2.1 使用[原版配置流程](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/docs/ai-setup.md)。
 
-Basic mode needs no models. In 0.2.2, configure Embedding in **Intelligence → Connections**, then enable cloud mode per scope under **Features**. Reranking, automatic ranking and relations, and automatic summaries are independent switches. Once enabled, background results go into session context without editing the originals. Undo individual changes in Activity & usage. Existing records require explicit backfill. Session startup and writes never wait for cloud models.
+Basic mode needs no models. In 0.2.3, configure Embedding in **Intelligence → Connections**, then enable Cloud mode site-wide under **Features** (covering global, project and bot scopes while keeping data isolated per scope). Reranking, automatic ranking and relations, and automatic summaries are independent switches. Once enabled, background results go into session context without editing the originals. Undo individual changes and review skipped counts in Activity & usage. Existing records require explicit backfill or one-click vector backfill. Session startup and writes never wait for cloud models.
 
 
 ## 整理记忆 / Organize memories
@@ -73,10 +73,10 @@ Basic mode needs no models. In 0.2.2, configure Embedding in **Intelligence → 
 
 | 入口 | 可以做什么 |
 | --- | --- |
-| 活跃记忆 | 查看重要性得分及理由。填入 0–100 的整数覆盖评分，清空恢复自动评分。可设置本地到期时间、保护或手动归档。 |
+| 活跃记忆 | 新建记忆或编辑标题、摘要与正文（自动记录修订历史）；查看重要性得分及理由，填入 0–100 覆盖评分或清空恢复自动评分；设置到期时间、保护、手动归档或移入回收站。 |
 | 重复与冲突 | 查看两条原文、日期和来源。选保留哪条，另一条归档。忽略后，任一记录版本变化才会重新核对。相似项从活跃记忆详情进入。 |
 | 整理策略与记录 | 勾选规则并点「预览影响」。核对下一轮的数量、ID 和去向，选择只保存或同时执行。规则持续影响此范围的未来记录。可在这里关掉任一规则，查看最近 50 次操作。 |
-| 归档与回收站 | 归档不参与日常检索和会话上下文。恢复后清除原到期时间并自动保护。需要重新参与整理时，在活跃记忆中解除保护。 |
+| 归档与回收站 | 归档与回收站条目不参与日常检索和会话上下文。恢复后清除原到期时间并自动保护；回收站内支持二次确认永久清除（连同修订历史一并删除）。 |
 
 **示例**　只希望临时安排到期后隐藏时，给这条记忆指定到期时间，单独启用自动归档，把未指定到期时间的天数保留为 0。若还希望 30 天后移到回收站，再单独启用清理。重要偏好可勾选保护。分数本身不会导致归档或清理。
 
@@ -97,9 +97,9 @@ Open the server URL, select a scope and inspect a record to correct its score or
   test "${#secret}" -eq 64
   printf 'API_TOKEN=%s\n' "$secret" > .env
   unset secret
-  docker run -d --name khm-022 --restart unless-stopped \
-    --env-file .env -p 127.0.0.1:18787:8787 -v khm-022-data:/data \
-    ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.2
+  docker run -d --name khm-023 --restart unless-stopped \
+    --env-file .env -p 127.0.0.1:18787:8787 -v khm-023-data:/data \
+    ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.3
 )
 ```
 
@@ -136,7 +136,7 @@ For remote use terminate TLS on a trusted proxy at the origin root. Keep the ups
 
 一个令牌可读写、导出和删除所有作用域的数据与历史。范围筛选不提供账户隔离。不同信任边界请独立部署。服务接收记忆、来源、标识和查询。SQLite、快照、导出文件和导入日志均可能包含敏感信息。回收站默认不自动清理。修订记录默认每条最多保留 30 份，可调 MAX_REVISIONS_PER_ENTRY。永久清除会删除在线历史，介质、备份和提供方仍可能留存副本。
 
-One token grants administrative access to all scopes. Use separate deployments for unrelated users. Secure the data volume and backups. Optional embeddings transfer titles, descriptions, bodies and queries to the selected endpoint. The legacy reindex command sends all active entries. The Intelligence panel scopes backfills separately. See [operations](OPERATIONS.md) before enabling this.
+One token grants administrative access to all scopes. Use separate deployments for unrelated users. Secure the data volume and backups. Optional embeddings transfer titles, descriptions, bodies and queries to the selected endpoint. The legacy reindex command sends all active entries. The Intelligence panel authorizes site-wide cloud mode and explicit historical backfill separately. See [operations](OPERATIONS.md) before enabling this.
 
 ## Build and release
 

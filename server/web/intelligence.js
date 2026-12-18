@@ -42,6 +42,7 @@ export function explain(tr, code) {
 export async function dashboard(ctx) {
   const { tr, add, group, button, input, run, refresh, ask, date, call, ignore } = ctx
   const data = await call('status')
+  ctx.root.replaceChildren()
   const { policy, changes, notes, scores } = data
   const { revision, enabled } = policy
   const action = (name, params, message) => async () => {
@@ -50,11 +51,45 @@ export async function dashboard(ctx) {
   }
   const { panel, updateMetrics } = controls(ctx, data, action, explain)
   if (!panel) return
+  const scope = ctx.scopeLabel
+    ? ctx.scopeLabel(ctx.key)
+    : ctx.key === 'global'
+      ? tr('全局', 'Global')
+      : ctx.key.startsWith('project:')
+        ? tr('项目 · ', 'Project · ') + ctx.key.slice(8)
+        : tr('机器人 · ', 'Bot · ') + ctx.key.slice(4)
+  const hasAutoRoles = enabled.includes('chat') || enabled.includes('decision')
+  const hasAutoHistory = (data.automatic ?? 0) > 0 || (data.totalAutomatic ?? 0) > 0
+  const hasLocalHistory = changes.length > 0 || notes.length > 0 || scores.length > 0
+  const showScoped =
+    hasAutoRoles || hasAutoHistory || hasLocalHistory || Boolean(data.hasScopedHistory)
+  if (showScoped && ctx.scopes && ctx.selectScope) {
+    const bar = group(panel, 'ai-scope-bar')
+    const heading = group(bar, 'ai-name')
+    add(heading, 'h3', tr('按范围查看记录与工具', 'Scoped activity & tools'))
+    add(
+      heading,
+      'time',
+      tr(
+        '仅筛选下方的自动优化记录、已确认变更与手动工具，不影响上方全站用量。',
+        'Filters records and manual tools below only. Site-wide usage above is unaffected.',
+      ),
+    )
+    const pick = add(bar, 'select', '')
+    pick.className = 'ai-scope-select'
+    pick.setAttribute('aria-label', tr('按范围筛选', 'Filter by scope'))
+    for (const item of ctx.scopes) {
+      const label = ctx.scopeLabel ? ctx.scopeLabel(item) : item
+      pick.add(new Option(label, item, false, item === ctx.key))
+    }
+    pick.onchange = () => ctx.selectScope(pick.value)
+  }
+  const pendingLoads = []
   let refreshRecords
-  if (enabled.includes('chat') || enabled.includes('decision')) {
+  if (hasAutoRoles || hasAutoHistory) {
     const log = add(panel, 'article', '')
     const heading = group(log, 'row')
-    const label = add(heading, 'h2', tr('自动优化记录', 'Automatic optimizations'))
+    const label = add(heading, 'h2', tr('自动优化记录', 'Automatic optimizations') + ' · ' + scope)
     const nav = group(heading)
     const hint = add(log, 'time', '')
     const list = group(log, 'ai-results')
@@ -66,14 +101,29 @@ export async function dashboard(ctx) {
       summary: tr('会话摘要', 'Summary'),
     }
     let at = 0
-    const records = async (offset, state) => {
-      const { items, total } = await call('optimizations', { offset, limit: 10 })
-      if (!list.isConnected) return
+    let requestedAt = 0
+    let recordGen = 0
+    const records = async (offset, state, usePoll = false) => {
+      if (usePoll && (requestedAt !== 0 || list.querySelector('details[open]'))) return
+      const gen = ++recordGen
+      if (!usePoll) requestedAt = offset
+      const invoke = usePoll && ctx.poll ? ctx.poll : call
+      let res
+      try {
+        res = await invoke('optimizations', { offset, limit: 10 })
+      } catch (err) {
+        if (!usePoll && gen === recordGen) requestedAt = at
+        throw err
+      }
+      const { items, total } = res
+      if (!list.isConnected || gen !== recordGen) return
+      if (usePoll && (requestedAt !== 0 || list.querySelector('details[open]'))) return
       at = offset
       const expanded = new Set([...list.querySelectorAll('details[open]')].map((d) => d.dataset.id))
       list.replaceChildren()
       nav.replaceChildren()
-      label.textContent = tr('自动优化记录', 'Automatic optimizations') + ' · ' + total
+      label.textContent =
+        tr('自动优化记录', 'Automatic optimizations') + ' · ' + scope + ' · ' + total
       if (offset)
         button(nav, tr('上一页', 'Previous'), () => run(() => records(offset - 10, state)))
       if (total > offset + items.length)
@@ -83,15 +133,20 @@ export async function dashboard(ctx) {
             '用于后续会话，原文仍可搜索。展开记录查看依据或撤销。',
             'Used in future sessions. Originals remain searchable. Expand for evidence or undo.',
           )
-        : state.queue.pending
+        : !hasAutoRoles
           ? tr(
-              '后台自动处理中，完成后会在这里显示。',
-              'Processing in the background. Results will appear here.',
+              '当前范围没有已应用的自动优化记录，可切换上方范围查看或前往功能开关重新授权。',
+              'No automatic optimizations in this scope. Switch scopes above or review Features.',
             )
-          : tr(
-              '没有已应用的优化。新增或修改符合条件的记忆后，会自动处理。',
-              'No optimizations yet. Eligible new or edited memories are processed automatically.',
-            )
+          : state.queue.pending
+            ? tr(
+                '后台自动处理中，完成后会在这里显示。',
+                'Processing in the background. Results will appear here.',
+              )
+            : tr(
+                '没有已应用的优化。新增或修改符合条件的记忆后，会自动处理。',
+                'No optimizations yet. Eligible new or edited memories are processed automatically.',
+              )
       for (const item of items) {
         const { id, kind, detail, source, peer } = item
         const box = add(list, 'details', '')
@@ -152,16 +207,16 @@ export async function dashboard(ctx) {
         )
       }
     }
-    await records(0, data)
+    pendingLoads.push(records(0, data))
     refreshRecords = async (state) => {
-      if (at === 0 && !list.querySelector('details[open]')) await records(0, state)
+      if (at === 0 && !list.querySelector('details[open]')) await records(0, state, true)
     }
   }
   watchQueue(ctx, data, panel, async (state) => {
     updateMetrics(state)
     await refreshRecords?.(state)
   })
-  if (changes.length || notes.length || scores.length) {
+  if (hasLocalHistory) {
     const history = add(panel, 'article', '')
     add(history, 'h2', tr('已确认的变更', 'Accepted changes'))
     const undo = (label, name, params) => {
@@ -192,6 +247,15 @@ export async function dashboard(ctx) {
         ref,
         undo: true,
       })
+  } else if (!hasAutoRoles && !hasAutoHistory && data.hasScopedHistory) {
+    const empty = add(panel, 'article', '')
+    add(
+      empty,
+      'p',
+      tr('当前范围（', 'No accepted changes in ') +
+        scope +
+        tr('）没有已确认的变更，可切换上方范围查看其他项目的历史记录。', '. Switch scopes above to view other projects.'),
+    )
   }
   const percent = (n) => Math.round(n * 100) + '%'
   const showDraft = async (box, params) => {
@@ -304,58 +368,86 @@ export async function dashboard(ctx) {
       true,
     )
     const hint = add(tools, 'time', '')
-    function sync() {
-      draft.disabled = !picks[0] || !picks[1] || picks[0].ref.pk === picks[1].ref.pk
-      hint.textContent = draft.disabled
-        ? tr(
-            '请选两条不同的记忆。仅最近 50 个匹配项可选。',
-            'Choose different records. Showing up to 50 matches each.',
-          )
-        : ''
+    function sync(loading = false) {
+      draft.disabled = loading || !picks[0] || !picks[1] || picks[0].ref.pk === picks[1].ref.pk
+      hint.textContent = loading
+        ? tr('正在加载可选记忆…', 'Loading eligible records…')
+        : draft.disabled
+          ? tr(
+              '请选两条不同的记忆。仅最近 50 个匹配项可选。',
+              'Choose different records. Showing up to 50 matches each.',
+            )
+          : ''
     }
-    const initial = await call('sources', { revision })
-    for (const [i, id] of ['A', 'B'].entries()) {
-      const col = group(fields, 'editor')
-      const lookup = group(col, 'ai-filter')
-      const query = input(lookup, tr('来源 ', 'Source ') + id, 'search', '', {
-        maxLength: 200,
-        placeholder: tr('搜索已授权的记忆', 'Find eligible records'),
-      })
-      const pick = add(col, 'select', '')
-      pick.setAttribute('aria-label', tr('选择记忆 ', 'Select source ') + id)
-      const text = add(col, 'time', '')
-      function populate({ items }) {
-        pick.replaceChildren()
-        if (!items.length)
-          pick.add(
-            new Option(tr('无可用记忆，请检查历史授权', 'No match. Review history grants.'), ''),
-          )
-        items.forEach((item, j) =>
-          pick.add(new Option(item.title + ' · ' + item.ref.id, String(j))),
-        )
-        pick.disabled = !items.length
-        pick.onchange = () => {
-          picks[i] = items[pick.selectedIndex]
-          text.textContent = picks[i]?.excerpt || ''
-          result.replaceChildren()
-          sync()
+    sync(true)
+    const loadSources = async () => {
+      picks.length = 0
+      fields.replaceChildren()
+      result.replaceChildren()
+      sync(true)
+      try {
+        const initial = await call('sources', { revision })
+        if (!composer.isConnected) return
+        fields.replaceChildren()
+        for (const [i, id] of ['A', 'B'].entries()) {
+          const col = group(fields, 'editor')
+          const lookup = group(col, 'ai-filter')
+          const query = input(lookup, tr('来源 ', 'Source ') + id, 'search', '', {
+            maxLength: 200,
+            placeholder: tr('搜索已授权的记忆', 'Find eligible records'),
+          })
+          const pick = add(col, 'select', '')
+          pick.setAttribute('aria-label', tr('选择记忆 ', 'Select source ') + id)
+          const text = add(col, 'time', '')
+          function populate({ items }) {
+            pick.replaceChildren()
+            if (!items.length)
+              pick.add(
+                new Option(tr('无可用记忆，请检查历史授权', 'No match. Review history grants.'), ''),
+              )
+            items.forEach((item, j) =>
+              pick.add(new Option(item.title + ' · ' + item.ref.id, String(j))),
+            )
+            pick.disabled = !items.length
+            pick.onchange = () => {
+              picks[i] = items[pick.selectedIndex]
+              text.textContent = picks[i]?.excerpt || ''
+              result.replaceChildren()
+              sync(false)
+            }
+            pick.onchange()
+          }
+          const search = () =>
+            run(async () => populate(await call('sources', { revision, query: query.value })))
+          button(lookup, tr('筛选', 'Filter'), search)
+          query.onkeydown = (e) => {
+            if (e.key === 'Enter' && !e.isComposing) search()
+          }
+          populate(initial)
+          if (i && initial.items.length > 1) {
+            pick.selectedIndex = 1
+            pick.onchange()
+          }
         }
-        pick.onchange()
-      }
-      const search = () =>
-        run(async () => populate(await call('sources', { revision, query: query.value })))
-      button(lookup, tr('筛选', 'Filter'), search)
-      query.onkeydown = (e) => {
-        if (e.key === 'Enter' && !e.isComposing) search()
-      }
-      populate(initial)
-      if (i && initial.items.length > 1) {
-        pick.selectedIndex = 1
-        pick.onchange()
+      } catch (err) {
+        if ((err?.status || Number(err?.message)) === 401) throw err
+        if (err?.name === 'AbortError' || !composer.isConnected) return
+        fields.replaceChildren()
+        add(
+          fields,
+          'p',
+          tr('加载可选记忆失败，请重试。', 'Failed to load eligible sources. Please retry.'),
+        ).className = 'signal'
+        button(fields, tr('重试加载来源', 'Retry loading sources'), () => run(loadSources))
+        sync(false)
       }
     }
+    pendingLoads.push(loadSources())
   }
-  if (!enabled.includes('decision')) return
+  if (!enabled.includes('decision')) {
+    await Promise.all(pendingLoads)
+    return
+  }
   const manual = add(add(panel, 'article', ''), 'details', '')
   manual.className = 'ai-extra'
   add(manual, 'summary', tr('判断详情与手动调整', 'Decision details and overrides'))
@@ -570,5 +662,6 @@ export async function dashboard(ctx) {
       }
     }
   }
-  await page(0)
+  pendingLoads.push(page(0))
+  await Promise.all(pendingLoads)
 }

@@ -92,7 +92,9 @@ function rank(db, scopeKey, cleaned, vector, embeddings, offset, limit) {
       row.description.toLowerCase().includes(keyword) ||
       row.body.toLowerCase().includes(keyword)
     const similarity =
-      vector && row.vector && (!embeddings.scoped || (!row.is_protected && row.allowed))
+      vector &&
+      row.vector &&
+      (!embeddings.scoped || (!row.is_protected && row.allowed && (!embeddings.allowed || embeddings.allowed(row))))
         ? cosineSimilarity(vector, row.vector)
         : 0
     if (!rank && !exact && similarity < MIN_VECTOR_SIMILARITY) continue

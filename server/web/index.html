@@ -10,25 +10,31 @@
 <body>
 <header>
   <strong><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 16l14 8 14-8M2 22l14 8 14-8M2 10l14 8 14-8-14-8Z"/></svg>Kettu Hybrid Memory</strong>
-  <div><button id="lang">English</button> <button hidden id="lock" data-en="Lock">锁定</button></div>
+  <div><button type="button" id="lang">English</button> <button type="button" hidden id="lock" data-en="Sign out">退出登录</button></div>
 </header>
 <main>
-  <section id="login">
+  <p hidden id="boot" role="status" data-en="Checking sign-in status…">正在检查登录状态…</p>
+  <section hidden id="login">
     <small>HYBRID MEMORY</small>
     <h1 data-en="Open your library">打开记忆库</h1>
-    <p data-en="Check the server address first. Your token grants full access to every scope and stays in this tab's memory.">请先核对服务地址。令牌可访问所有作用域，仅保存在此页内存中。</p>
+    <p data-en="Check the server address first. Your token creates an HttpOnly session cookie that scripts and local storage cannot read. Use Sign out anytime to revoke it on the server.">请先核对服务地址。令牌将建立 HttpOnly 会话 Cookie（网页脚本和本地存储无法读取），随时可点击右上角「退出登录」在服务端立即失效。</p>
     <code id="origin"></code>
-    <form id="unlock" autocomplete="off">
+    <form id="unlock">
       <label for="token" data-en="API token">API 令牌</label>
-      <input id="token" required type="password" autocomplete="off">
-      <button class="primary" data-en="Connect">连接服务</button>
+      <div class="secret-field">
+        <input id="token" required type="password" autocomplete="current-password">
+        <button type="button" id="toggle-token" data-en="Show">显示</button>
+      </div>
+      <label class="check remember"><input id="remember" type="checkbox" checked><span data-en="Keep me signed in for 30 days (unchecked: browser session cookie, expires on server after 24 hours)">保持登录状态 30 天（不勾选时服务端最长保留 24 小时，关闭浏览器后通常失效）</span></label>
+      <button id="connect" class="primary" data-en="Connect">连接服务</button>
     </form>
   </section>
-  <p id="error" role="alert"></p>
+  <div id="error" role="alert"></div>
   <div hidden id="library">
     <div class="row heading"><div><h1 data-en="Memory library">记忆库</h1><p id="status"></p></div>
-      <div class="actions"><button id="ai" data-en="Intelligence">智能设置</button>
-      <button id="organize" data-en="Rules &amp; history">整理策略与记录</button></div>
+      <div class="actions"><button type="button" id="create-memory" class="primary" data-en="New memory">新建记忆</button>
+      <button type="button" id="ai" data-en="Intelligence">智能设置</button>
+      <button type="button" id="organize" data-en="Rules &amp; history">整理策略与记录</button></div>
     </div>
     <div id="notice" role="status"></div>
     <form id="filters">
@@ -45,7 +51,7 @@
     <div hidden id="settings"></div>
     <div class="columns" id="records">
       <section>
-        <div class="row"><strong id="count"></strong><div><button id="prev" data-en="Previous">上一页</button> <button id="next" data-en="Next">下一页</button></div></div>
+        <div class="row"><strong id="count"></strong><div><button type="button" id="prev" data-en="Previous">上一页</button> <button type="button" id="next" data-en="Next">下一页</button></div></div>
         <div id="items"></div>
       </section>
       <article id="details"></article>
@@ -53,8 +59,8 @@
   </div>
 </main>
 <dialog id="confirm"><h2 id="confirm-title"></h2><p id="confirm-message"></p><div class="actions">
-  <button id="cancel" autofocus data-en="Cancel">取消</button>
-  <button id="accept" class="primary" data-en="Confirm">确认</button>
+  <button type="button" id="cancel" autofocus data-en="Cancel">取消</button>
+  <button type="button" id="accept" class="primary" data-en="Confirm">确认</button>
 </div></dialog>
 </body>
 </html>

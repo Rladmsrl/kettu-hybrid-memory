@@ -12,6 +12,9 @@ export function installAI(sql) {
       scope_key TEXT PRIMARY KEY, revision INTEGER NOT NULL, roles TEXT NOT NULL,
       signature TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS ai_meta (
+      key TEXT PRIMARY KEY, value TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS ai_jobs (
       pk INTEGER REFERENCES memories(pk) ON DELETE CASCADE,
       kind TEXT, version INTEGER NOT NULL, revision INTEGER NOT NULL,
@@ -35,9 +38,10 @@ export function installAI(sql) {
     BEGIN
       DELETE FROM ai_verifications WHERE pk=NEW.pk OR peer=NEW.pk;
     END;
-    CREATE TRIGGER IF NOT EXISTS ai_verify_policy AFTER UPDATE OF revision ON ai_policy
+    DROP TRIGGER IF EXISTS ai_verify_policy;
+    CREATE TRIGGER ai_verify_policy AFTER UPDATE OF revision ON ai_policy
     BEGIN
-      DELETE FROM ai_verifications WHERE pk IN (SELECT pk FROM memories WHERE scope_key=NEW.scope_key);
+      DELETE FROM ai_verifications WHERE NEW.scope_key='*' OR pk IN (SELECT pk FROM memories WHERE scope_key=NEW.scope_key);
     END;
     CREATE TRIGGER IF NOT EXISTS ai_verify_job AFTER UPDATE OF revision ON ai_jobs
     BEGIN
@@ -83,7 +87,7 @@ export function installAI(sql) {
         SELECT m.pk,'chat',m.version,p.revision,0 FROM ai_auto x
         JOIN memories m ON m.pk=CASE WHEN x.pk=NEW.pk THEN x.peer ELSE x.pk END
         JOIN ai_allowed g ON g.pk=m.pk AND g.version=m.version
-        JOIN ai_policy p ON p.scope_key=m.scope_key
+        JOIN ai_policy p ON p.scope_key='*'
         WHERE x.kind='summary' AND x.disabled=0 AND x.pk<>x.peer AND (x.pk=NEW.pk OR x.peer=NEW.pk)
           AND m.scope_key=NEW.scope_key AND m.is_protected=0
           AND m.deleted_at IS NULL AND m.archived_at IS NULL
@@ -163,7 +167,52 @@ export function installAI(sql) {
       .some((c) => c.name === 'extras')
   ) {
     sql.exec(`ALTER TABLE ai_allowed ADD COLUMN extras TEXT NOT NULL DEFAULT '[]';
-      UPDATE ai_allowed SET extras=COALESCE((SELECT p.roles FROM memories m
-        JOIN ai_policy p ON p.scope_key=m.scope_key WHERE m.pk=ai_allowed.pk),'[]')`)
+      UPDATE ai_allowed SET extras=COALESCE(
+        (SELECT p.roles FROM memories m JOIN ai_policy p ON p.scope_key=m.scope_key WHERE m.pk=ai_allowed.pk),
+        (SELECT p.roles FROM ai_policy p WHERE p.scope_key='*'),
+        '[]')`)
+  }
+  // Consolidate legacy per-scope AI policies and daily quotas into one site-wide row ('*').
+  // Require explicit site-wide consent before resuming any outbound model calls.
+  const legacyPolicies = sql.prepare("SELECT * FROM ai_policy WHERE scope_key<>'*'").all()
+  if (legacyPolicies.length) {
+    const hasSite = sql.prepare("SELECT 1 FROM ai_policy WHERE scope_key='*'").get()
+    if (!hasSite) {
+      const order = ['embedding', 'rerank', 'decision', 'chat']
+      const maxRev = Math.max(1, ...legacyPolicies.map((r) => Number(r.revision) || 1))
+      const activeRows = legacyPolicies
+        .map((r) => ({ ...r, parsed: JSON.parse(r.roles) }))
+        .filter((r) => Array.isArray(r.parsed) && r.parsed.length > 0)
+      if (activeRows.length) {
+        const union = order.filter((role) => activeRows.some((r) => r.parsed.includes(role)))
+        const paused = Number(activeRows.some((r) => r.paused))
+        sql
+          .prepare(
+            `INSERT INTO ai_policy(scope_key,revision,roles,signature,paused)
+          VALUES('*',?,?,'changed',?)`,
+          )
+          .run(maxRev, JSON.stringify(union), paused)
+        // Per-scope verification drafts are incompatible with unconfirmed site-wide consent.
+        sql.prepare('DELETE FROM ai_verifications').run()
+        sql.prepare('UPDATE ai_jobs SET revision=?').run(maxRev)
+      } else {
+        sql.prepare('DELETE FROM ai_verifications').run()
+      }
+    }
+    sql.prepare("DELETE FROM ai_policy WHERE scope_key<>'*'").run()
+  }
+  if (sql.prepare("SELECT 1 FROM ai_usage WHERE scope_key<>'*' LIMIT 1").get()) {
+    sql.exec(`
+      INSERT INTO ai_usage(day,scope_key,role,calls,failed,input,output,ms)
+        SELECT day,'*',role,SUM(calls),SUM(failed),SUM(input),SUM(output),SUM(ms)
+        FROM ai_usage WHERE scope_key<>'*' GROUP BY day,role
+      ON CONFLICT(day,scope_key,role) DO UPDATE SET
+        calls=calls+excluded.calls,
+        failed=failed+excluded.failed,
+        input=input+excluded.input,
+        output=output+excluded.output,
+        ms=ms+excluded.ms;
+      DELETE FROM ai_usage WHERE scope_key<>'*';
+    `)
   }
 }

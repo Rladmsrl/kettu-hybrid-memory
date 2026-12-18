@@ -4,6 +4,12 @@
 const SESSION_CONTEXT_TIMEOUT_MS = 1200
 const STATUS_TIMEOUT_MS = 4000
 const CALL_TIMEOUT_MS = 12000
+const STATUS_SYNC_COOLDOWN_MS = 5000
+const VIEW_STATUS_GRACE_MS = 250
+
+let lastStatusSyncAt = 0
+let statusSeq = 0
+let inflightViewSync = null
 
 async function readConnectionConfig() {
   const rawUrl = await kettu.call('settings.get', 'serverUrl')
@@ -131,42 +137,124 @@ async function setStatusSafe(text) {
   try {
     await kettu.call('status.set', text ? String(text).slice(0, 120) : null)
   } catch {
-    // Never let status banner update break memory calls.
+    if (typeof console !== 'undefined' && console && typeof console.warn === 'function') {
+      console.warn('status.set failed')
+    }
   }
 }
 
-async function diagnose() {
+function waitAtMost(promise, ms) {
+  let id
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      id = setTimeout(resolve, ms)
+    }),
+  ]).finally(() => {
+    if (id !== undefined) clearTimeout(id)
+  })
+}
+
+async function resolveIsZh(payload) {
+  const hint = payload && typeof payload.locale === 'string' ? payload.locale.trim() : ''
+  if (hint) return hint.toLowerCase().startsWith('zh')
+  try {
+    const appLocale = await kettu.call('app.locale')
+    if (typeof appLocale === 'string' && appLocale.trim()) {
+      return appLocale.trim().toLowerCase().startsWith('zh')
+    }
+  } catch {
+    // Older hosts or test sandboxes may not expose app.locale.
+  }
+  return true
+}
+
+const CONFIG_STATES = {
+  unconfigured: true,
+  missing_key: true,
+  invalid_config: true,
+  invalid_budget: true,
+}
+
+async function diagnose(payload) {
+  const seq = ++statusSeq
+  const isZh = await resolveIsZh(payload)
   const res = await apiRequest('POST', '/v1/memory/status', {}, STATUS_TIMEOUT_MS)
   if (!res.ok) {
-    const messages = {
-      needs_setup: '填写服务地址和令牌 / Set URL & token',
-      auth_failed: '认证失败，请核对令牌 / Check API token',
-      timeout: '连接超时 / Server timed out',
-      invalid_response: '响应异常，请核对版本与地址 / Check server version & URL',
-      not_found: '未找到接口 / Check URL & upgrade server',
-    }
-    const summary = messages[res.code] || '连接失败，检查服务及网络权限 / Check service & permission'
-    await setStatusSafe(summary)
+    const messages = isZh
+      ? {
+          needs_setup: '请填写服务地址和 API 令牌',
+          auth_failed: '认证失败，请核对 API 令牌',
+          timeout: '连接超时，请检查服务是否在线',
+          invalid_response: '服务响应异常，请核对地址和版本',
+          not_found: '未找到接口，请核对地址或升级服务端',
+        }
+      : {
+          needs_setup: 'Set server URL and API token',
+          auth_failed: 'Auth failed, check API token',
+          timeout: 'Server timed out',
+          invalid_response: 'Invalid response, check URL and version',
+          not_found: 'Endpoint not found, check URL or upgrade server',
+        }
+    const summary =
+      messages[res.code] ||
+      (isZh ? '连接失败，请检查服务地址和网络权限' : 'Connection failed, check service and network permission')
+    if (seq === statusSeq) await setStatusSafe(summary)
     return { healthy: false, summary }
   }
   const data = res.data || {}
   if (data.apiVersion !== 1 || !/^0\.2\.\d+$/.test(data.version)) {
-    const summary = '请用 0.2.x 服务端，新版云端智能需 0.2.2 / Use server 0.2.x, upgrade to 0.2.2 for cloud automation'
-    await setStatusSafe(summary)
+    const summary = isZh
+      ? '请使用 0.2.x 服务端（自动整理需 0.2.2）'
+      : 'Use server 0.2.x (0.2.2+ for cloud automation)'
+    if (seq === statusSeq) await setStatusSafe(summary)
     return { healthy: false, summary }
   }
-  const hints = {
-    off: '关键词 / FTS5',
-    untested: '向量待验证 / Vector untested',
-    degraded: '向量降级，检查模型 / Vector failed, FTS5 available',
-    ready: '向量可用 / Vector ready',
-  }
   const total = data.counts.global + data.counts.project + data.counts.bot
-  const coverage = data.embeddingEnabled ? ' · ' + data.embeddedCount + '/' + total : ''
-  const upgrade = /^0\.2\.[01]$/.test(data.version) ? ' · 云端自动整理需 0.2.2 / Cloud automation needs 0.2.2' : ''
-  const summary = ('v' + data.version + ' · ' + (hints[data.embeddingState] || 'FTS5') +
-    coverage + ' · ' + total + ' active' + (data.healthy ? '' : ' · 服务异常 / Unhealthy') + upgrade).slice(0, 120)
-  await setStatusSafe(summary)
+  const embedded =
+    Number.isSafeInteger(data.embeddedCount) && data.embeddedCount >= 0 ? data.embeddedCount : 0
+  const state = data.embeddingEnabled ? data.embeddingState : 'off'
+  const modeLabel =
+    !data.embeddingEnabled || state === 'off'
+      ? isZh
+        ? '关键词搜索'
+        : 'Keyword search'
+      : state === 'ready'
+        ? isZh
+          ? '语义搜索可用'
+          : 'Semantic ready'
+        : state === 'untested'
+          ? isZh
+            ? '语义搜索待验证'
+            : 'Semantic untested'
+          : state === 'needs_consent'
+            ? isZh
+              ? '语义搜索待确认，已回退关键词'
+              : 'Semantic needs approval, using keyword'
+            : CONFIG_STATES[state]
+              ? isZh
+                ? '语义搜索配置异常，已回退关键词'
+                : 'Semantic misconfigured, using keyword'
+              : isZh
+                ? '语义搜索异常，已回退关键词'
+                : 'Semantic failed, using keyword'
+  const showIndexed = data.embeddingEnabled && (state === 'ready' || state === 'untested')
+  const countLabel =
+    total === 0
+      ? isZh
+        ? '暂无记忆'
+        : 'No memories'
+      : isZh
+        ? total + ' 条记忆' + (showIndexed ? '（已索引 ' + embedded + ' 条）' : '')
+        : total + (total === 1 ? ' memory' : ' memories') + (showIndexed ? ' (' + embedded + ' indexed)' : '')
+  const unhealthy = data.healthy ? '' : isZh ? ' · 服务异常' : ' · Unhealthy'
+  const upgrade = /^0\.2\.[01]$/.test(data.version)
+    ? isZh
+      ? ' · 升级服务端至 0.2.2 可用自动整理'
+      : ' · Upgrade server to 0.2.2 for automation'
+    : ''
+  const summary = ('v' + data.version + ' · ' + modeLabel + ' · ' + countLabel + unhealthy + upgrade).slice(0, 120)
+  if (seq === statusSeq) await setStatusSafe(summary)
   const out = {
     healthy: data.healthy,
     summary,
@@ -175,6 +263,19 @@ async function diagnose() {
     out.counts = data.counts
   }
   return out
+}
+
+function syncStatusForView(locale) {
+  if (inflightViewSync) return inflightViewSync
+  const now = Date.now()
+  if (now - lastStatusSyncAt < STATUS_SYNC_COOLDOWN_MS) return null
+  lastStatusSyncAt = now
+  inflightViewSync = diagnose({ locale })
+    .catch(() => null)
+    .finally(() => {
+      inflightViewSync = null
+    })
+  return inflightViewSync
 }
 
 kettu.on('memory.getStatus', diagnose)
@@ -244,8 +345,12 @@ kettu.on('memory.delete', async (payload) => {
   return res.data
 })
 
-kettu.on('settings.changed', async () => {
-  await diagnose()
+kettu.on('settings.changed', async (payload) => {
+  await diagnose(payload)
+})
+
+kettu.on('app.locale', async (payload) => {
+  await diagnose(payload)
 })
 
 function formatShortDate(ms) {
@@ -265,12 +370,14 @@ kettu.on('view.data', async (req) => {
   const limit = 25
   const requested = Number(req.params && req.params.offset)
   const offset = Number.isSafeInteger(requested) && requested >= 0 ? requested : 0
+  const statusSync = offset === 0 ? syncStatusForView(req.locale) : null
   const res = await apiRequest(
     'GET',
     `/v1/trash?limit=${limit}&offset=${offset}&compact=true`,
     undefined,
     CALL_TIMEOUT_MS,
   )
+  if (statusSync) await waitAtMost(statusSync, VIEW_STATUS_GRACE_MS)
   if (!res.ok) {
     throw new Error(res.message)
   }
