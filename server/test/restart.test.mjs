@@ -35,7 +35,7 @@ test(
         [fileURLToPath(new URL('../src/index.mjs', import.meta.url))],
         {
           cwd: dir,
-          env: { AUTO_PURGE_TRASH: 'true', API_TOKEN: token, PORT: '0', DB_PATH: file, HOST: '127.0.0.1' },
+          env: { AUTO_PURGE_TRASH: 'true', API_TOKEN: token, PORT: '0', DB_PATH: file, HOST: '127.0.0.1', LOCAL_EMBEDDING: 'off' },
           stdio: ['ignore', 'pipe', 'inherit'],
         },
       )

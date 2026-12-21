@@ -1,3 +1,31 @@
+# 0.2.4
+
+基础模式内置中文语义模型：不外发、零配置，就能用语义搜索、相似记忆提示和疑似重复与冲突核对。模型未就绪时自动使用关键词搜索。插件权限不变。
+
+## 主要更新
+
+- **内置语义搜索**　服务进程内用 ONNX Runtime 运行中英双语向量模型 `jina-v2-base-zh`，每条记忆在后台生成本地向量，搜索时与关键词排名融合。换一种说法、用英文查中文记忆都能找到。记忆原文、搜索词和向量都不会发到第三方，ONNX Runtime 自带的使用遥测也已默认关闭。
+- **语义匹配**　详情页「相似项」和「重复与冲突」列表会列出语义相近的记忆对并显示相似度，仍由本地规则判断是否冲突。高度相近且没有数字、否定差异的记录可以手动合并，另一条进入归档、可恢复。自动合并仍只处理完全相同的记录。
+- **云端模式回退到本地语义**　云端向量超时、失败、未索引，或搜索词含敏感信息不能外发时，搜索改用本地向量，不再直接退回纯关键词。
+- **切换模式保留自动优化结果**　切回基础模式后，系统会保留自动评分、重复折叠、冲突提示、新规优先和摘要，暂停用于会话。切回云端时开启对应功能，选择「旧记忆仅恢复本机缓存，不补建」，即可复用匹配的向量和优化结果，无需重算旧记忆。手动撤销的结果保持撤销。
+- **按内存自动选模型**　内存上限不足 1 GiB（容器内按 cgroup 限制）时自动改用 `bge-small-zh-v1.5`。可用 `LOCAL_EMBEDDING_MODEL` 指定模型，用 `LOCAL_EMBEDDING=off` 关闭。
+- **模型校验与回退**　加载前校验模型文件的大小和 SHA-256。模型目录不可写、下载失败或文件损坏时，服务继续提供读写与关键词检索。
+- **检索与队列修正**　重复与冲突页先筛选再取相似度最高的 200 对，避免漏掉目标记忆。本地查询推理同时最多 4 个任务，繁忙时可继续用关键词搜索。仅恢复缓存后，删除摘要的一条来源不会给另一条未授权来源新建摘要任务。
+- **管理页与状态**　顶部显示「基础模式 · 本地语义（已索引 x / y）」，搜索提示「关键词与本地语义联合检索」。`/v1/status` 新增 `localSemantic`，`embeddingMode` 为 `builtin`。旧版插件会直接显示「语义搜索可用」。
+
+## 安装与升级
+
+1. 从发布页下载 `kettu-hybrid-memory-0.2.4.tar.gz` 和配套的 `.sha256` 文件，校验后解压到新目录。`npm run deploy` 会自动安装两个运行依赖（`onnxruntime-node`、`@huggingface/tokenizers`），首次启动时在后台下载模型到 `data/models/`（可提前运行 `npm run fetch-model`）。Docker 镜像 `ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.4` 已内置模型。
+2. **升级前先备份数据库和私有配置。** 新增的 `local_vectors` 表存放可重建的本地索引，`ai_auto.paused_for` 用于核对暂停结果对应的模型。结构版本仍为 2。升级后服务自动为旧记忆建立本地索引。
+3. 默认模型使服务进程占用约 500 MB 内存，小内存主机自动使用约 200 MB 的轻量模型。详见[内置语义搜索](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.4/docs/local-semantic.md)。
+4. 0.2.1–0.2.3 插件可继续连接 0.2.4 服务端，本次没有新增插件权限。手动安装时请校验并解压 `kettu-hybrid-memory-0.2.4-plugin.zip`。
+
+[部署指南](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.4/README.md) · [内置语义搜索](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.4/docs/local-semantic.md) · [升级与备份](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.4/OPERATIONS.md) · [云端智能与用量](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.4/docs/ai-setup.md)
+
+## English
+
+Server and plugin 0.2.4 add built-in semantic search to Basic mode. A Chinese/English embedding model (`jina-v2-base-zh`, or `bge-small-zh-v1.5` on hosts with less than 1 GiB) runs inside the service with ONNX Runtime. It powers hybrid search, similar-memory hints, semantic duplicate and conflict review, and manual merging of near-paraphrases. Memories, queries and vectors never leave the server, and nothing needs to be configured. Cloud mode now falls back to local vectors when cloud embedding is unavailable or a query is private. Vectors live in the additive `local_vectors` table and rebuild automatically. The Docker image bundles the models. Node deployments install two runtime packages and fetch the pinned, checksum-verified model on first start. Switching to Basic pauses automatic optimizations and clears cloud permissions. Enable the matching features and choose cache-only restoration to reuse compatible results without reprocessing history. No new plugin permissions.
+
 # 0.2.3
 
 云端智能改为全站统一配置与授权并新增一键索引全部旧数据；管理后台支持持久化登录态、直接新建/编辑/删除记忆与回收站永久清除，并清晰展示敏感过滤和受保护的跳过统计。默认仍为基础模式，插件权限不变。

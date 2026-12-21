@@ -18,6 +18,13 @@ services:
       EMBEDDING_API_KEY: "${EMBEDDING_API_KEY:-}"
       EMBEDDING_MODEL: "${EMBEDDING_MODEL:-}"
       EMBEDDING_TIMEOUT_MS: "${EMBEDDING_TIMEOUT_MS:-2500}"
+      # Built-in semantic search for basic mode. Runs inside the container, sends nothing out.
+      LOCAL_EMBEDDING: "${LOCAL_EMBEDDING:-auto}"
+      LOCAL_EMBEDDING_MODEL: "${LOCAL_EMBEDDING_MODEL:-}"
+      LOCAL_EMBEDDING_THREADS: "${LOCAL_EMBEDDING_THREADS:-1}"
+      LOCAL_MODEL_DOWNLOAD: "${LOCAL_MODEL_DOWNLOAD:-true}"
+      LOCAL_MODEL_DIR: "${LOCAL_MODEL_DIR:-}"
+      LOCAL_MODEL_MIRROR: "${LOCAL_MODEL_MIRROR:-}"
       AI_BASE_URL: "${AI_BASE_URL:-}"
       AI_API_KEY: "${AI_API_KEY:-}"
       AI_DAILY_LIMIT: "${AI_DAILY_LIMIT:-}"

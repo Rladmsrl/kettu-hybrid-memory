@@ -6,6 +6,19 @@ try {
   english = localStorage.getItem('khm_lang') === 'en'
 } catch {}
 const tr = (cn, en) => (english ? en : cn)
+// Built-in semantic index shown in basic mode. Nothing is sent out of the server.
+const localLabel = (info) =>
+  info.state === 'ready'
+    ? tr('本地语义（已索引 ', 'Local semantic (') +
+      info.indexed +
+      ' / ' +
+      info.total +
+      tr('）', ' indexed)')
+    : info.state === 'unavailable'
+      ? tr('本地语义不可用，使用关键词检索', 'Local semantic unavailable, keyword search')
+      : info.state === 'downloading'
+        ? tr('本地语义模型下载中', 'Downloading local semantic model')
+        : tr('本地语义加载中', 'Loading local semantic model')
 let authenticated = false
 let requiresAuth = true
 let offset = 0
@@ -405,9 +418,9 @@ async function compare(ref, peer) {
     box.removeAttribute('aria-busy')
   }
   box.replaceChildren()
-  const { kind, left, right, evidence, dismissed, canMerge, canReverse } = result
-  add(box, 'small', actionName(kind))
-  if (evidence) {
+  const { kind, left, right, evidence, dismissed, canMerge, canReverse, cosine } = result
+  add(box, 'small', actionName(kind) + (cosine == null ? '' : tr(' · 语义相似 ', ' · Semantic ') + cosine.toFixed(2)))
+  if (evidence?.key) {
     const words = {
       positive: tr('肯定', 'Positive'),
       negative: tr('否定', 'Negative'),
@@ -676,8 +689,8 @@ function openMemoryEditor({ mode, item = null }) {
       form,
       'time',
       tr(
-        '保存后自动记录新的修订版本；开启云端智能时将重新建立语义索引。',
-        'Saves a new revision; cloud semantic index updates automatically.',
+        '保存后自动记录新的修订版本，语义索引会在后台自动更新。',
+        'Saves a new revision; the semantic index updates in the background.',
       ),
     )
   }
@@ -1190,7 +1203,9 @@ async function list(start, opts = {}) {
             ? status.embeddingState === 'needs_consent'
               ? tr('云端待重新确认', 'Cloud needs approval')
               : tr('云端配置异常', 'Cloud unavailable')
-            : status.embeddingMode + ' / ' + status.embeddingState)
+            : status.localSemantic && status.embeddingMode === 'builtin'
+              ? tr('基础模式 · ', 'Basic · ') + localLabel(status.localSemantic)
+              : status.embeddingMode + ' / ' + status.embeddingState)
       : tr(' · 基础模式', ' · Basic')) +
     (status.autoPurge ? tr(' · 普通回收站已开启定期清除', ' · Ordinary trash retention on') : '')
   const allScopes = Array.from(new Set(['global', ...scopes]))
@@ -1268,7 +1283,10 @@ async function list(start, opts = {}) {
     el('notice').textContent =
       page.mode === 'semantic'
         ? [
-            tr('关键词与语义联合检索', 'Hybrid search'),
+            page.local
+              ? tr('关键词与本地语义联合检索', 'Hybrid search · local semantic')
+              : tr('关键词与语义联合检索', 'Hybrid search'),
+            page.local && page.fallback && explain(tr, page.fallback),
             page.reranked && tr('已重排', 'Reranked'),
             page.rerankIssue &&
               tr('已跳过重排 · ', 'Rerank skipped · ') + explain(tr, page.rerankIssue),
@@ -1299,7 +1317,12 @@ async function list(start, opts = {}) {
       b,
       'time',
       review
-        ? item.left.id + ' / ' + item.right.id
+        ? item.left.id +
+            ' / ' +
+            item.right.id +
+            (item.evidence?.cosine == null
+              ? ''
+              : tr(' · 语义 ', ' · Semantic ') + item.evidence.cosine.toFixed(2))
         : [
             entry.reason ? actionName(entry.reason) : '',
             entry.id,

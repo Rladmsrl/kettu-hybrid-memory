@@ -1,12 +1,12 @@
-# Kettu Hybrid Memory 0.2.3
+# Kettu Hybrid Memory 0.2.4
 
-把 Kettu 的全局、项目和机器人记忆保存在自己的服务器上。默认使用基础模式，无需模型密钥，即可用中文搜索、核对冲突、查看修订历史和找回误删的记忆。需要单独安装「混合记忆」插件，要求 Kettu ≥ 0.1.77。
+把 Kettu 的全局、项目和机器人记忆保存在自己的服务器上。默认使用基础模式，无需模型密钥，即可用中文搜索、内置语义搜索、核对重复与冲突、查看修订历史和找回误删的记忆。需要单独安装「混合记忆」插件，要求 Kettu ≥ 0.1.77。
 
-**0.2.3 更新**　云端智能改为全站统一配置与授权并新增一键索引全部旧数据；管理后台支持持久化登录态、直接新建/编辑/删除记忆与回收站永久清除，并展示敏感过滤与受保护跳过统计。查看[更新日志](CHANGELOG.md)和[模型用量说明](docs/ai-setup.md)。
+**0.2.4 更新**　基础模式内置中英双语语义模型，不外发、零配置，就能用语义搜索、相似记忆提示和疑似重复与冲突核对；云端向量不可用时也会改用本地向量。查看[更新日志](CHANGELOG.md)和[内置语义搜索](docs/local-semantic.md)。
 
-Self-hosted Kettu memory backend with CJK-aware FTS5, optional reciprocal rank fusion, revision history, importance ranking, conflict review, reversible merging and retention rules. Requires a separate Tier 2 plugin. [Plugin guide / 插件指南](plugin/README.md) · [Operations / 迁移与恢复](OPERATIONS.md) · [Roadmap / 规划](ROADMAP.md)
+Self-hosted Kettu memory backend with CJK-aware FTS5, built-in on-server semantic search, reciprocal rank fusion, revision history, importance ranking, conflict review, reversible merging and retention rules. Requires a separate Tier 2 plugin. [Plugin guide / 插件指南](plugin/README.md) · [Operations / 迁移与恢复](OPERATIONS.md) · [Roadmap / 规划](ROADMAP.md)
 
-[下载 0.2.3 服务端、插件和校验文件](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.3) · [升级与备份](OPERATIONS.md) · [可选的云端智能](docs/ai-setup.md)
+[下载 0.2.4 服务端、插件和校验文件](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.4) · [升级与备份](OPERATIONS.md) · [可选的云端智能](docs/ai-setup.md)
 
 ## 让 Agent 帮你部署 / Deploy with an agent
 
@@ -29,7 +29,7 @@ https://raw.githubusercontent.com/Rladmsrl/kettu-hybrid-memory/main/README.md
 
 1. **检查目标主机。** 如果已部署，报告版本和运行状态，未经确认不[升级](OPERATIONS.md)。首次安装请新建一个长期保留的目录。优先选用端口 `18787`，如已占用则换用空闲端口，保留原有服务。
 2. **根据已有环境选择一种方式。**
-   - **Node.js**　macOS 或 Linux 已有 Node.js 24+ 和 npm 时，从[发布页](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.3)下载 `kettu-hybrid-memory-0.2.3.tar.gz` 和同名 `.sha256` 文件。校验通过后解压，按下方「本机安装」启动。保持前台进程运行，验证时另开终端。
+   - **Node.js**　macOS 或 Linux 已有 Node.js 24+ 和 npm 时，从[发布页](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.4)下载 `kettu-hybrid-memory-0.2.4.tar.gz` 和同名 `.sha256` 文件。校验通过后解压，按下方「本机安装」启动。保持前台进程运行，验证时另开终端。
    - **Docker**　确认 Docker 引擎运行在目标主机上，按下方「直接使用 Docker 镜像」启动。使用独立的容器名和数据卷，检查宿主机端口映射。
 3. **限制访问。** 只在宿主机的 `127.0.0.1` 上提供服务。远程访问使用指定域名的 HTTPS 反向代理，保留 `Authorization` 请求头。令牌保存在目标主机权限为 `0600` 的 `.env` 中，不写入聊天、日志或命令行参数。
 4. **验证连接。** 确认 `GET /healthz` 返回 `200`，不带令牌访问 `GET /v1/status` 返回 `401`。在目标主机用脚本从本次部署的 `.env` 读取 `API_TOKEN`，在内存中构造 Bearer 请求头，重新请求状态接口。确认返回 `200`、`healthy: true` 和预期版本。远程部署还要通过 HTTPS 域名复测。
@@ -39,32 +39,38 @@ https://raw.githubusercontent.com/Rladmsrl/kettu-hybrid-memory/main/README.md
 
 ## 本机安装 / Local installation
 
-在可信的新目录中验证配套 SHA-256 再解压。勿在旧服务目录运行。下例使用 macOS 或 Linux、Node 24+（含 SQLite、FTS5 和 JSON），无需安装 npm 依赖。选择一个空闲端口，默认 8787。示例显式指定 18787，因此插件中的服务地址应填 `http://127.0.0.1:18787`。直接运行 `npm run deploy` 时才使用默认端口 8787。
+在可信的新目录中验证配套 SHA-256 再解压。勿在旧服务目录运行。下例使用 macOS 或 Linux、Node 24+（含 SQLite、FTS5 和 JSON）。`npm run deploy` 会自动安装内置语义搜索的两个运行依赖，首次启动时在后台下载模型到 `data/models/`；离线或安装失败时服务照常启动并使用关键词搜索。选择一个空闲端口，默认 8787。示例显式指定 18787，因此插件中的服务地址应填 `http://127.0.0.1:18787`。直接运行 `npm run deploy` 时才使用默认端口 8787。
 
 Verify the matching checksum in a clean directory before extraction. Use Node 24+ on macOS or Linux. Choose a free port. The example uses 18787 to avoid an existing server on the default 8787.
 
 ```sh
-shasum -a 256 -c kettu-hybrid-memory-0.2.3.tar.gz.sha256
-mkdir khm-023
-tar -xzf kettu-hybrid-memory-0.2.3.tar.gz -C khm-023
-cd khm-023
+shasum -a 256 -c kettu-hybrid-memory-0.2.4.tar.gz.sha256
+mkdir khm-024
+tar -xzf kettu-hybrid-memory-0.2.4.tar.gz -C khm-024
+cd khm-024
 npm run deploy -- --port 18787
 ```
 
 1. 首次启动生成 32 字节随机令牌，写入私有 `.env`。用本地可信编辑器取出 API_TOKEN 的值。不要贴进聊天、URL、日志或 shell 历史。重复启动沿用原值。只初始化可用 `npm run setup -- --port 18787`。
 2. 在同机访问 [管理页](http://127.0.0.1:18787/) 并验证登录。[/healthz](http://127.0.0.1:18787/healthz) 仅检查进程。管理页支持持久化 HttpOnly 登录会话，登录后可选 global、project 或 bot，新建、编辑、搜索、核对相似项、展开历史、移入回收站、确认恢复或二次确认永久清除。公用设备离开时请点击「退出登录」。
 3. 若使用配套插件 ZIP，先校验其 .sha256，解压到独立目录，确认根目录有 plugin.json，按宿主本地插件安装流程加载。在插件设置填写服务根地址和令牌。先核对认证状态、版本与数量，再决定是否在设置的记忆页选择目标层。旧配置和数据不会自动迁移。停止前台 Node 可用 Ctrl+C。
-4. 首次接入前阅读[备份与迁移](OPERATIONS.md)。升级请用新目录和快照。0.2.1 / 0.2.2 插件可继续访问 0.2.3 服务器。新版全站云端智能与网页会话功能需要 0.2.3 服务端，建议先升级服务端。
+4. 首次接入前阅读[备份与迁移](OPERATIONS.md)。升级请用新目录和快照。0.2.1–0.2.3 插件可继续访问 0.2.4 服务器。全站云端智能与网页会话需要 0.2.3+，内置语义搜索需要 0.2.4 服务端，建议先升级服务端。
 
 Copy only the generated API_TOKEN value from the private .env file into the management page and Kettu settings. Open the base URL on the same device. Check status, counts and version before routing any layer in Settings › Memory. Keep the original server and plugin available through cutover. Stop foreground Node with Ctrl+C. Use a new deployment and the snapshot procedure for upgrades.
+
+## 内置语义搜索 / Built-in semantic search
+
+基础模式自带中英双语向量模型，跑在记忆服务进程里。搜索时关键词与语义联合排序，详情页「相似项」和「重复与冲突」会列出语义相近的记忆。记忆、搜索词和向量都不会外发，也不需要配置。模型未就绪时自动使用关键词搜索。默认模型使服务进程占用约 500 MB 内存，内存上限不足 1 GiB 时自动换用约 200 MB 的轻量模型，`LOCAL_EMBEDDING=off` 可关闭。[工作方式、模型与配置](docs/local-semantic.md)
+
+Basic mode ships a Chinese/English embedding model that runs inside the service. It powers hybrid search, similar-memory hints and semantic duplicate review without sending memories, queries or vectors anywhere and without any configuration. Keyword search takes over while the model loads. Expect about 500 MB of memory with the default model; hosts with less than 1 GiB switch to a compact model automatically. Set `LOCAL_EMBEDDING=off` to disable it. [Details](docs/local-semantic.md)
 
 ## 云端智能 / Cloud intelligence
 
 「智能设置 → 模型连接」支持为每项功能单独配置 HTTPS 地址、API Key、模型 ID 和全站每日调用上限。模式、连接、授权与额度全站统一生效，记忆检索与整理仍严格按范围隔离。启用前可查看用途、发送的数据、每日预估和一次性历史补建量。试算不调用模型。[数据范围与用量示例](docs/ai-setup.md#哪些数据会发给模型)
 
-基础模式无需模型。进入「智能设置 → 模型连接」配置 Embedding，再到「功能开关」全站启用云端智能。结果重排、自动整理与评分、自动摘要可分别开启。确认授权后，已开启的功能自动运行，也可通过顶部横幅「一键索引全部旧数据」补齐缺失的语义索引。变更模型地址或模型 ID 需要重新确认。原文保留，可在「优化记录与用量」中查看跳过统计并逐项撤销。保留 `EMBEDDING_MODE=off`，插件无需模型密钥。历史记忆需单独授权。[接入指南](docs/ai-setup.md)包含环境变量、限额与备份说明。旧版 0.2.1 使用[原版配置流程](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/docs/ai-setup.md)。
+基础模式无需配置模型。进入「智能设置 → 模型连接」配置 Embedding，再到「功能开关」全站启用云端智能。结果重排、自动整理与评分、自动摘要可分别开启。确认授权后，已开启的功能自动运行，也可通过顶部横幅「一键索引全部旧数据」补齐缺失的语义索引。变更模型地址或模型 ID 需要重新确认。原文保留，可在「优化记录与用量」中查看跳过统计并逐项撤销。保留 `EMBEDDING_MODE=off`，插件无需模型密钥。切回基础模式会暂停使用自动优化结果。要复用仍有效的结果，重新开启对应功能并选择「旧记忆仅恢复本机缓存，不补建」。需要云端处理其他旧记忆时，可改选「包含符合条件的历史记忆（全部范围）」。仅补建向量不会恢复自动评分或摘要。[接入指南](docs/ai-setup.md)包含环境变量、限额与备份说明。旧版 0.2.1 使用[原版配置流程](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/docs/ai-setup.md)。
 
-Basic mode needs no models. In 0.2.3, configure Embedding in **Intelligence → Connections**, then enable Cloud mode site-wide under **Features** (covering global, project and bot scopes while keeping data isolated per scope). Reranking, automatic ranking and relations, and automatic summaries are independent switches. Once enabled, background results go into session context without editing the originals. Undo individual changes and review skipped counts in Activity & usage. Existing records require explicit backfill or one-click vector backfill. Session startup and writes never wait for cloud models.
+Basic mode needs no model setup. In 0.2.4, configure Embedding in **Intelligence → Connections**, then enable Cloud mode site-wide under **Features** (covering global, project and bot scopes while keeping data isolated per scope). Reranking, automatic ranking and relations, and automatic summaries are independent switches. Once enabled, background results go into session context without editing the originals. Undo individual changes and review skipped counts in Activity & usage. Existing records require explicit backfill or one-click vector backfill. Session startup and writes never wait for cloud models.
 
 
 ## 整理记忆 / Organize memories
@@ -97,9 +103,9 @@ Open the server URL, select a scope and inspect a record to correct its score or
   test "${#secret}" -eq 64
   printf 'API_TOKEN=%s\n' "$secret" > .env
   unset secret
-  docker run -d --name khm-023 --restart unless-stopped \
-    --env-file .env -p 127.0.0.1:18787:8787 -v khm-023-data:/data \
-    ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.3
+  docker run -d --name khm-024 --restart unless-stopped \
+    --env-file .env -p 127.0.0.1:18787:8787 -v khm-024-data:/data \
+    ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.4
 )
 ```
 
@@ -136,11 +142,11 @@ For remote use terminate TLS on a trusted proxy at the origin root. Keep the ups
 
 一个令牌可读写、导出和删除所有作用域的数据与历史。范围筛选不提供账户隔离。不同信任边界请独立部署。服务接收记忆、来源、标识和查询。SQLite、快照、导出文件和导入日志均可能包含敏感信息。回收站默认不自动清理。修订记录默认每条最多保留 30 份，可调 MAX_REVISIONS_PER_ENTRY。永久清除会删除在线历史，介质、备份和提供方仍可能留存副本。
 
-One token grants administrative access to all scopes. Use separate deployments for unrelated users. Secure the data volume and backups. Optional embeddings transfer titles, descriptions, bodies and queries to the selected endpoint. The legacy reindex command sends all active entries. The Intelligence panel authorizes site-wide cloud mode and explicit historical backfill separately. See [operations](OPERATIONS.md) before enabling this.
+One token grants administrative access to all scopes. Use separate deployments for unrelated users. Secure the data volume and backups. Optional embeddings transfer titles, descriptions, bodies and queries to the selected endpoint. The built-in semantic search of Basic mode keeps everything on the server. The legacy reindex command sends all active entries. The Intelligence panel authorizes site-wide cloud mode and explicit historical backfill separately. See [operations](OPERATIONS.md) before enabling this.
 
 ## Build and release
 
-`npm test` runs isolated tests. `npm run bench` repeats the [keyword benchmark](BENCHMARK.md). `npm run bundle` uses Node and Python 3.9+ to write a source .tar.gz, a plugin-only .zip and matching .sha256 files under dist/. The source list in scripts/bundle.mjs also serves as the public file inventory. Use a clean checkout made from the unpacked archive. Never add the whole live deployment to git. The SVG source is in scripts/icon.svg. The plugin includes the existing PNG. No model weights or npm runtime libraries are bundled. Node and the base Linux image retain their respective licenses. [MIT](LICENSE) · [Changes](CHANGELOG.md)
+`npm test` runs isolated tests. `npm run bench` runs the [keyword benchmark](BENCHMARK.md) and includes the semantic benchmark when the default model is present. Install dependencies with `npm ci --ignore-scripts` and run `npm run fetch-model -- jina-v2-base-zh` to include the real model tests. `npm run bundle` uses Node and Python 3.9+ to write a source .tar.gz, a plugin-only .zip and matching .sha256 files under dist/. The source list in scripts/bundle.mjs also serves as the public file inventory. Use a clean checkout made from the unpacked archive. Never add the whole live deployment to git. The SVG source is in scripts/icon.svg. The plugin includes the existing PNG. No model weights or npm runtime libraries are bundled in the source archive; `npm run deploy` installs the two runtime packages from `package-lock.json` and the service fetches the pinned, checksum-verified model on first start. The Docker image includes both. See [third-party notices](THIRD_PARTY_NOTICES.md) for the model and runtime licenses. [MIT](LICENSE) · [Changes](CHANGELOG.md)
 
 The release workflow reads the matching top-level version section in `CHANGELOG.md` and appends the verified image digest. Kettu Marketplace version notes are submitted separately.
 

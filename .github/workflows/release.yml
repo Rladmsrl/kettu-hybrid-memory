@@ -22,6 +22,8 @@ jobs:
           node-version: '24'
       - run: |
           test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          npm run fetch-model -- jina-v2-base-zh
           npm test
           npm run bundle
           cd dist && sha256sum -c *.sha256

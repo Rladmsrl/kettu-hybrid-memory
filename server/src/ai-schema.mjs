@@ -1,5 +1,8 @@
 // Additive tables keep existing v2 files and the offline snapshot tooling compatible.
 export function installAI(sql) {
+  const columns = sql.prepare('PRAGMA table_info(ai_auto)').all()
+  if (columns.length && !columns.some((c) => c.name === 'paused_for'))
+    sql.exec('ALTER TABLE ai_auto ADD COLUMN paused_for TEXT')
   const invalidate = `
       DELETE FROM ai_allowed WHERE pk=NEW.pk;
       DELETE FROM ai_notes WHERE pk=NEW.pk;
@@ -66,7 +69,7 @@ export function installAI(sql) {
       pk INTEGER NOT NULL REFERENCES memories(pk) ON DELETE CASCADE,
       peer INTEGER NOT NULL REFERENCES memories(pk) ON DELETE CASCADE,
       kind TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL,
-      disabled INTEGER NOT NULL DEFAULT 0, UNIQUE(pk,peer,kind)
+      disabled INTEGER NOT NULL DEFAULT 0, paused_for TEXT, UNIQUE(pk,peer,kind)
     );
     CREATE INDEX IF NOT EXISTS ix_auto_peer ON ai_auto(peer,kind);
     CREATE INDEX IF NOT EXISTS ix_auto_primary ON ai_auto(pk,kind);
@@ -88,7 +91,9 @@ export function installAI(sql) {
         JOIN memories m ON m.pk=CASE WHEN x.pk=NEW.pk THEN x.peer ELSE x.pk END
         JOIN ai_allowed g ON g.pk=m.pk AND g.version=m.version
         JOIN ai_policy p ON p.scope_key='*'
-        WHERE x.kind='summary' AND x.disabled=0 AND x.pk<>x.peer AND (x.pk=NEW.pk OR x.peer=NEW.pk)
+        WHERE x.kind='summary' AND x.disabled=0 AND x.paused_for IS NULL
+          AND x.pk<>x.peer AND (x.pk=NEW.pk OR x.peer=NEW.pk)
+          AND EXISTS(SELECT 1 FROM json_each(g.extras) WHERE value='chat')
           AND m.scope_key=NEW.scope_key AND m.is_protected=0
           AND m.deleted_at IS NULL AND m.archived_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM ai_auto s WHERE s.pk=m.pk AND s.peer=m.pk AND s.kind='summary');
@@ -149,6 +154,16 @@ export function installAI(sql) {
       DELETE FROM ai_scores WHERE pk=NEW.pk AND OLD.manual_score IS NOT NEW.manual_score;
       UPDATE ai_scores SET version=NEW.version WHERE pk=NEW.pk AND version=OLD.version;
       DELETE FROM ai_notes WHERE pk=NEW.pk;
+    END;
+  `)
+  // disabled=1 is a permanent undo. A paused result instead remembers which
+  // model configuration produced it. The normal source/peer invalidations still apply.
+  sql.exec(`
+    CREATE TEMP VIEW active_auto AS SELECT * FROM ai_auto WHERE disabled=0 AND paused_for IS NULL;
+    CREATE TRIGGER IF NOT EXISTS ai_auto_paused_version AFTER UPDATE OF version ON memories
+    WHEN OLD.version<>NEW.version
+    BEGIN
+      DELETE FROM ai_auto WHERE paused_for IS NOT NULL AND (pk=NEW.pk OR peer=NEW.pk);
     END;
   `)
   // Older previews cached a blended score. Recover the original model rating

@@ -34,7 +34,7 @@ export function explain(tr, code) {
     cancelled: ['授权已变化', 'Permission changed'],
     private: ['敏感内容仅本地匹配', 'Sensitive text stays on server'],
     exact: ['精确 ID 命中', 'Exact ID'],
-    unindexed: ['尚无可用向量', 'No vectors yet'],
+    unindexed: ['尚无可用的云端向量', 'No cloud vectors yet'],
   }
   return tr(...(labels[code] || ['暂时不可用', 'Unavailable']))
 }

@@ -8,6 +8,7 @@ import { buildEmbeddingText } from './embeddings.mjs'
 import pkg from '../../package.json' with { type: 'json' }
 import { similarItems } from './similar.mjs'
 import { hybridSearch } from './search.mjs'
+import { LocalSemantic } from './local-semantic.mjs'
 
 export const LIMITS = {
   entryTitle: 80,
@@ -151,13 +152,25 @@ function generateEntryId(title, db, scopeKey) {
 }
 
 export class HybridMemoryService {
-  constructor({ db, embeddings, config, fetchImpl, now = () => Date.now() }) {
+  constructor({ db, embeddings, config, fetchImpl, now = () => Date.now(), localEmbedder, log }) {
     this.db = db
     this.embeddings = embeddings
     this.config = config
     this.now = now
     this.db.clock = now
+    // Built-in semantic index (basic mode and cloud fallback). Never sends data anywhere.
+    this.local = localEmbedder ? new LocalSemantic(this, localEmbedder, { log }) : null
     this.ai = new Intelligence(this, fetchImpl)
+  }
+
+  // Cloud or legacy vectors when active, otherwise the built-in local index.
+  searchClient(scopeKey) {
+    return this.ai.client(scopeKey) ?? this.local?.client() ?? null
+  }
+
+  close() {
+    this.local?.close()
+    this.ai.close()
   }
 
   toKettuEntry(row) {
@@ -190,6 +203,16 @@ export class HybridMemoryService {
       embeddedCount: legacyCount,
     } = this.db.countsByLayer(this.embeddings?.model ?? null, this.embeddings?.dimensions ?? null)
     const total = counts.global + counts.project + counts.bot
+    const localInfo = this.local ? this.local.summary() : null
+    // Basic mode uses the built-in index when neither cloud nor legacy vectors are selected.
+    const local = !cloudSelected && !this.embeddings?.enabled ? localInfo : null
+    const localState = local
+      ? local.state === 'ready'
+        ? 'ready'
+        : local.state === 'unavailable'
+          ? 'unavailable'
+          : 'untested'
+      : null
     const dims = this.ai.pool.dimensions
     const embeddedCount = cloudActive
       ? this.db.db
@@ -204,7 +227,9 @@ export class HybridMemoryService {
           .filter((r) => this.ai.eligibilityFor(r.pk, r.version).canSend).length
       : cloudSelected
         ? 0
-        : legacyCount
+        : local
+          ? local.indexed
+          : legacyCount
     const embeddingState = cloudActive
       ? cloud.state
       : cloudSelected
@@ -213,20 +238,30 @@ export class HybridMemoryService {
           : (cloud?.state || 'unconfigured')
         : this.embeddings?.enabled
           ? (this.embeddings.state ?? 'untested')
-          : 'off'
+          : local
+            ? localState
+            : 'off'
     const modeLabel = cloudActive
       ? `Hybrid FTS5 + Vector (Cloud, ${embeddedCount}/${total} embedded)`
       : cloudSelected
         ? `Hybrid FTS5 + Vector (Cloud ${embeddingState})`
         : this.embeddings?.enabled
           ? `Hybrid FTS5 + Vector (${this.embeddings.model}, ${embeddedCount}/${total} embedded)`
-          : 'FTS5 BM25 (CJK-aware)'
+          : local?.state === 'ready'
+            ? `Hybrid FTS5 + Local Vector (${local.model}, ${embeddedCount}/${total} embedded)`
+            : local
+              ? `FTS5 BM25 (CJK-aware) · local semantic ${local.state}`
+              : 'FTS5 BM25 (CJK-aware)'
     return {
       healthy: true,
       version: pkg.version,
       apiVersion: 1,
       autoPurge: Boolean(this.config.autoPurge),
-      embeddingMode: cloudSelected ? 'remote' : (this.config.embedding?.mode ?? 'off'),
+      embeddingMode: cloudSelected
+        ? 'remote'
+        : this.embeddings?.enabled || !local
+          ? (this.config.embedding?.mode ?? 'off')
+          : 'builtin',
       embeddingState,
       summary: `${modeLabel} · ${total} active, ${trashCount} in trash`,
       counts,
@@ -234,8 +269,9 @@ export class HybridMemoryService {
       embeddedCount,
       ...(cloudActive ? { cloudMode: true } : {}),
       ...(cloudSelected && !cloudActive ? { cloudPending: true } : {}),
-      embeddingEnabled: Boolean(cloudSelected || this.embeddings?.enabled),
-      embeddingModel: cloud?.model ?? this.embeddings?.model ?? null,
+      embeddingEnabled: Boolean(cloudSelected || this.embeddings?.enabled || local),
+      embeddingModel: cloud?.model ?? this.embeddings?.model ?? local?.model ?? null,
+      ...(localInfo ? { localSemantic: localInfo } : {}),
     }
   }
 
@@ -350,24 +386,36 @@ export class HybridMemoryService {
         : ''
 
     const client = this.ai.client(scopeKey)
+    const localClient = this.local?.client() ?? null
     const privateQuery =
       client?.scoped &&
       typeof payload.query === 'string' &&
       (blockedText(payload.query) || this.ai.containsKey(payload.query))
-    const result = await hybridSearch({
-      db: this.db,
-      embeddings: privateQuery ? null : client,
-      scopeKey,
-      query,
-      offset,
-      limit,
-    })
+    // Private queries never leave the server, so the built-in index may still serve them.
+    const primary = privateQuery ? localClient : (client ?? localClient)
+    const search = (embeddings) =>
+      hybridSearch({ db: this.db, embeddings, scopeKey, query, offset, limit })
+    let result = await search(primary)
+    let usedLocal = !!localClient && primary === localClient
+    if (
+      client?.scoped &&
+      !privateQuery &&
+      localClient &&
+      result.mode !== 'semantic' &&
+      client.fallback &&
+      client.fallback !== 'exact'
+    ) {
+      // Cloud vector timed out, failed or is not indexed yet. Fall back to local semantics.
+      result = await search(localClient)
+      usedLocal = true
+    }
 
     return {
       items: result.rows.map((row) => this.toKettuEntry(row)),
       hasMore: result.hasMore,
       total: result.total,
       mode: result.mode,
+      ...(usedLocal && result.mode === 'semantic' ? { local: true } : {}),
       ...(result.reranked ? { reranked: true } : {}),
       ...(client?.rerankIssue ? { rerankIssue: client.rerankIssue } : {}),
       ...(privateQuery || client?.fallback
@@ -388,7 +436,9 @@ export class HybridMemoryService {
     const row = this.db.getRow(scopeKey, validateId(payload?.id))
     if (!row) throw new MemoryServiceError('not_found', 'Refresh the list', 404)
     return {
-      items: this.db.readAt(this.now(), () => similarItems(this.db, row, this.ai.client(scopeKey))),
+      items: this.db.readAt(this.now(), () =>
+        similarItems(this.db, row, this.searchClient(scopeKey)),
+      ),
     }
   }
 
@@ -445,7 +495,7 @@ export class HybridMemoryService {
         ? await this.embeddings.embed(buildEmbeddingText(draft))
         : null
 
-    return this.db.transaction(() => {
+    const result = this.db.transaction(() => {
       const current = this.db.getRow(scopeKey, id, true)
       if (
         before?.pk !== current?.pk ||
@@ -491,6 +541,8 @@ export class HybridMemoryService {
         ...(mode === 'overwrite' ? { replaced: !!current } : {}),
       }
     })
+    this.local?.kick()
+    return result
   }
 
   delete(payload) {

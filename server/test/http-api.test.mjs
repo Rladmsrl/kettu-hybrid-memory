@@ -408,6 +408,22 @@ test('plugin diagnoses setup, HTTP 401, timeout, old server and vector fallback 
         status: 200,
         body: JSON.stringify({
           ...base,
+          apiVersion: 1,
+          version: '0.2.4',
+          embeddingState: 'needs_consent',
+          embeddingEnabled: true,
+          localSemantic: { state: 'ready', indexed: 1 },
+        }),
+      },
+      {},
+      /语义搜索待确认，已回退本地语义/,
+    ],
+    [
+      'local',
+      {
+        status: 200,
+        body: JSON.stringify({
+          ...base,
           counts: { global: 18, project: 0, bot: 0 },
           apiVersion: 1,
           version: '0.2.2',

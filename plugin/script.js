@@ -214,6 +214,10 @@ async function diagnose(payload) {
   const embedded =
     Number.isSafeInteger(data.embeddedCount) && data.embeddedCount >= 0 ? data.embeddedCount : 0
   const state = data.embeddingEnabled ? data.embeddingState : 'off'
+  const fallback =
+    data.localSemantic && data.localSemantic.state === 'ready' && data.localSemantic.indexed > 0
+      ? (isZh ? '已回退本地语义' : 'using local semantics')
+      : (isZh ? '已回退关键词' : 'using keyword')
   const modeLabel =
     !data.embeddingEnabled || state === 'off'
       ? isZh
@@ -229,15 +233,15 @@ async function diagnose(payload) {
             : 'Semantic untested'
           : state === 'needs_consent'
             ? isZh
-              ? '语义搜索待确认，已回退关键词'
-              : 'Semantic needs approval, using keyword'
+              ? '语义搜索待确认，' + fallback
+              : 'Semantic needs approval, ' + fallback
             : CONFIG_STATES[state]
               ? isZh
-                ? '语义搜索配置异常，已回退关键词'
-                : 'Semantic misconfigured, using keyword'
+                ? '语义搜索配置异常，' + fallback
+                : 'Semantic misconfigured, ' + fallback
               : isZh
-                ? '语义搜索异常，已回退关键词'
-                : 'Semantic failed, using keyword'
+                ? '语义搜索异常，' + fallback
+                : 'Semantic failed, ' + fallback
   const showIndexed = data.embeddingEnabled && (state === 'ready' || state === 'untested')
   const countLabel =
     total === 0

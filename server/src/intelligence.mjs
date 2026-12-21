@@ -556,6 +556,7 @@ export class Intelligence {
   backfillEstimate() {
     const p = this.policy()
     const embEnabled = p.enabled.includes('embedding')
+    const cached = this.auto.cachedJobs()
     const result = {
       eligible: 0,
       sensitive: 0,
@@ -570,6 +571,11 @@ export class Intelligence {
       embeddingInput: 0,
       decisionInput: 0,
       chatInput: 0,
+      saved: {
+        decision: { calls: 0, input: 0 },
+        chat: { calls: 0, input: 0 },
+        verified: { calls: 0, input: 0 },
+      },
     }
     const rows = this.sql.prepare(
       `SELECT pk,version,embedding_model,embedding_version,length(embedding) AS embedding_bytes,
@@ -586,6 +592,11 @@ export class Intelligence {
       }
       result.eligible++
       result.decisionInput += info.excerptUnits
+      for (const role of ['decision', 'chat', 'verified']) {
+        if (!cached[role].has(row.pk) || (role !== 'decision' && !info.chatEligible)) continue
+        result.saved[role].calls++
+        result.saved[role].input += info.excerptUnits
+      }
       const needsVec = !this.hasValidVector(row)
       const hasGrant = embEnabled && Boolean(row.has_grant)
       if (needsVec) {
@@ -740,7 +751,7 @@ export class Intelligence {
       .prepare("SELECT count(*) AS n FROM memories WHERE embedding_model LIKE 'khm:%'")
       .get().n
     const totalAutomatic = this.sql
-      .prepare('SELECT count(*) AS n FROM ai_auto WHERE disabled=0')
+      .prepare('SELECT count(*) AS n FROM active_auto')
       .get().n
     const hasScopedHistory = light
       ? false
@@ -761,16 +772,20 @@ export class Intelligence {
       ...(estimate ? { backfillEstimate: this.backfillEstimate() } : {}),
       automatic: this.sql
         .prepare(
-          'SELECT count(*) AS n FROM ai_auto a JOIN memories m ON m.pk=a.pk WHERE m.scope_key=? AND a.disabled=0',
+          'SELECT count(*) AS n FROM active_auto a JOIN memories m ON m.pk=a.pk WHERE m.scope_key=?',
         )
         .get(key).n,
       totalAutomatic,
+      pausedAutomatic: this.sql
+        .prepare('SELECT count(*) AS n FROM ai_auto WHERE disabled=0 AND paused_for IS NOT NULL')
+        .get().n,
       hasScopedHistory,
       notes,
       scores,
       vectors,
       policy: p,
       legacy: this.legacy,
+      ...(this.service.local ? { localSemantic: this.service.local.summary() } : {}),
       hasAuth: this.hasAuth,
       counts,
       queue,
@@ -801,13 +816,16 @@ export class Intelligence {
     assert(!selected.length || selected.includes('embedding'))
     assert(!selected.length || (this.hasAuth && !this.legacy))
     assert(payload.backfill === undefined || typeof payload.backfill === 'boolean')
-    assert(selected.length || !payload.backfill)
+    assert(payload.restoreCached === undefined || typeof payload.restoreCached === 'boolean')
+    assert(!(payload.restoreCached && payload.backfill))
+    assert(selected.length || (!payload.backfill && !payload.restoreCached))
     const changed = this.db.transaction(() => {
       const previous = this.status(key)
       check(previous.policy.revision === payload.revision)
       if (selected.length) check(previous.proof === payload.proof)
       if (
         !payload.backfill &&
+        !payload.restoreCached &&
         !previous.policy.changed &&
         selected.length === previous.policy.selected.length &&
         selected.every((role) => previous.policy.selected.includes(role))
@@ -827,19 +845,7 @@ export class Intelligence {
           Number(!!selected.length && previous.policy.paused),
         )
       const reset = !selected.length || previous.policy.changed || payload.backfill
-      // Keep explicit undo markers across backfill. Drop derived effects when their role is removed.
-      if (previous.policy.changed || !selected.length)
-        this.sql.prepare('DELETE FROM ai_auto WHERE disabled=0').run()
-      else {
-        if (!selected.includes('decision'))
-          this.sql
-            .prepare(
-              "DELETE FROM ai_auto WHERE disabled=0 AND (kind<>'summary' OR json_extract(detail,'$.verified')=1)",
-            )
-            .run()
-        if (!selected.includes('chat'))
-          this.sql.prepare("DELETE FROM ai_auto WHERE disabled=0 AND kind='summary'").run()
-      }
+      this.auto.suspend(selected, previous.policy.changed)
       if (reset) {
         this.sql.prepare('DELETE FROM ai_allowed').run()
         this.sql.prepare('DELETE FROM ai_jobs').run()
@@ -858,8 +864,25 @@ export class Intelligence {
         this.sql.prepare('UPDATE ai_jobs SET revision=?').run(revision)
       }
       if (reset || !selected.includes('decision')) this.sql.prepare('DELETE FROM ai_reports').run()
-      if (selected.length && payload.backfill === true) {
+      if (payload.restoreCached) {
+        // A cached vector can participate in a local similarity comparison. Do
+        // not extend historical Rerank, Decision or Chat grants or enqueue work.
+        const grant = this.sql.prepare(
+          "INSERT OR IGNORE INTO ai_allowed(pk,version,extras) VALUES(?,?,'[]')",
+        )
+        for (const row of this.sql.prepare(
+          `SELECT pk,version,embedding_model,embedding_version,length(embedding) AS embedding_bytes
+           FROM memories WHERE is_protected=0 AND ${active}`,
+        ).iterate()) {
+          if (this.hasValidVector(row) && this.eligibilityFor(row.pk, row.version).canSend)
+            grant.run(row.pk, row.version)
+        }
+        this.auto.resume(selected, { localOnly: true })
+      } else if (payload.backfill) {
         const cfg = this.policy()
+        const results = this.auto.reusable()
+        const cached = this.auto.cachedJobs(results)
+        const summaries = cfg.enabled.includes('decision') ? cached.verified : cached.chat
         for (const row of this.sql
           .prepare(
             `SELECT pk,scope_key,version,embedding_model,embedding_version,length(embedding) AS embedding_bytes
@@ -879,11 +902,12 @@ export class Intelligence {
               kind === 'embedding'
                 ? !this.hasValidVector(row)
                 : kind === 'chat'
-                  ? info.chatEligible
-                  : kind === 'decision'
+                  ? info.chatEligible && !summaries.has(row.pk)
+                  : kind === 'decision' && !cached.decision.has(row.pk)
             if (needed) insert.run(row.pk, kind, row.version, cfg.revision, this.now())
           }
         }
+        this.auto.resume(cfg.enabled, { results })
       }
       return true
     })
@@ -1005,7 +1029,7 @@ export class Intelligence {
           automatic:
             this.sql
               .prepare(
-                "SELECT combined_score(?,json_extract(detail,'$.rating')) AS value FROM ai_auto WHERE pk=? AND kind='score' AND disabled=0",
+                "SELECT combined_score(?,json_extract(detail,'$.rating')) AS value FROM active_auto WHERE pk=? AND kind='score'",
               )
               .get(score.score, row.pk)?.value ?? null,
           at: row.at,
@@ -1254,7 +1278,7 @@ export class Intelligence {
         check(
           this.sql
             .prepare(
-              `UPDATE ai_auto SET disabled=1,detail='{}' WHERE id=? AND disabled=0
+              `UPDATE ai_auto SET disabled=1,detail='{}' WHERE id=? AND disabled=0 AND paused_for IS NULL
           AND pk IN (SELECT pk FROM memories WHERE scope_key=?)`,
             )
             .run(p.id, key).changes === 1,
@@ -1285,7 +1309,7 @@ export class Intelligence {
           )
           check(value === p.value)
           this.sql
-            .prepare("UPDATE ai_auto SET disabled=1,detail='{}' WHERE pk=? AND kind='score'")
+            .prepare("UPDATE ai_auto SET disabled=1,detail='{}',paused_for=NULL WHERE pk=? AND kind='score'")
             .run(row.pk)
           check(
             this.sql

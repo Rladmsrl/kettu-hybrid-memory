@@ -79,11 +79,12 @@ function rank(db, scopeKey, cleaned, vector, embeddings, offset, limit) {
   const keyword = cleaned.toLowerCase()
   const fused = []
   const semantic = []
-  for (const row of db.searchCandidates(
-    scopeKey,
-    vector ? embeddings.model : null,
-    vector?.length ?? 0,
-  )) {
+  const minSimilarity = embeddings?.minSimilarity ?? MIN_VECTOR_SIMILARITY
+  const source =
+    vector && embeddings.candidates
+      ? embeddings.candidates(scopeKey)
+      : db.searchCandidates(scopeKey, vector ? embeddings.model : null, vector?.length ?? 0)
+  for (const row of source) {
     const rank = ranks.get(row.pk)
     const titleMatch = row.title.toLowerCase().includes(keyword)
     const exact =
@@ -97,31 +98,38 @@ function rank(db, scopeKey, cleaned, vector, embeddings, offset, limit) {
       (!embeddings.scoped || (!row.is_protected && row.allowed && (!embeddings.allowed || embeddings.allowed(row))))
         ? cosineSimilarity(vector, row.vector)
         : 0
-    if (!rank && !exact && similarity < MIN_VECTOR_SIMILARITY) continue
+    if (!rank && !exact && similarity < minSimilarity) continue
     const hit = {
       pk: row.pk,
       version: row.version,
       updatedAt: row.updated_at,
       similarity,
+      lexical: !!rank || exact,
       score:
         (row.id === cleaned ? 1 : 0) +
         (rank ? 1 / (RRF_K + rank) : 0) +
         (exact ? 0.008 : 0) +
         (titleMatch ? 0.005 : 0),
     }
-    if (similarity >= MIN_VECTOR_SIMILARITY) semantic.push(hit)
+    if (similarity >= minSimilarity) semantic.push(hit)
     fused.push(hit)
   }
   const newest = (a, b) => b.updatedAt - a.updatedAt || b.pk - a.pk
   semantic.sort((a, b) => b.similarity - a.similarity || newest(a, b))
+  // A smaller local model has a flatter similarity tail. Keep only its strongest
+  // purely semantic matches so unrelated rows do not pad the result list.
+  const cap = embeddings?.maxSemanticOnly ?? Infinity
+  let semanticOnly = 0
   semantic.forEach((hit, i) => {
     hit.score += 1.15 / (RRF_K + i + 1)
+    if (!hit.lexical && ++semanticOnly > cap) hit.dropped = true
   })
-  fused.sort((a, b) => b.score - a.score || newest(a, b))
+  const kept = semanticOnly > cap ? fused.filter((hit) => !hit.dropped) : fused
+  kept.sort((a, b) => b.score - a.score || newest(a, b))
   return {
-    rows: fused.slice(offset, offset + limit),
-    total: fused.length,
-    hasMore: offset + limit < fused.length,
+    rows: kept.slice(offset, offset + limit),
+    total: kept.length,
+    hasMore: offset + limit < kept.length,
     mode: semantic.length ? 'semantic' : 'keyword',
   }
 }

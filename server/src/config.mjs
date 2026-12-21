@@ -1,4 +1,5 @@
 import { modelConfig } from './models.mjs'
+import { DEFAULT_MIRRORS, LOCAL_MODELS, autoLocalModel, validateMirrors } from './local-semantic.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -108,6 +109,21 @@ export function loadConfig(overrides = {}) {
     )
       throw new Error('Remote embeddings require an explicit HTTPS endpoint and API key')
   }
+  // Built-in semantic search for basic mode: on by default, in-process, nothing is sent out.
+  const localMode =
+    overrides.localEmbedding ??
+    process.env.LOCAL_EMBEDDING ??
+    (process.env.NODE_TEST_CONTEXT ? 'off' : 'auto')
+  if (!['auto', 'off'].includes(localMode)) throw new Error('Invalid LOCAL_EMBEDDING (auto or off)')
+  const localModel =
+    overrides.localEmbeddingModel ?? (process.env.LOCAL_EMBEDDING_MODEL || autoLocalModel())
+  if (!Object.hasOwn(LOCAL_MODELS, localModel))
+    throw new Error('LOCAL_EMBEDDING_MODEL must be one of ' + Object.keys(LOCAL_MODELS).join(', '))
+  const mirrors = (process.env.LOCAL_MODEL_MIRROR ?? '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+  if (mirrors.length) validateMirrors(mirrors)
   return {
     host,
     port,
@@ -124,6 +140,14 @@ export function loadConfig(overrides = {}) {
       apiKey: embeddingApiKey,
       model: embeddingModel,
       timeoutMs: embeddingTimeoutMs,
+    },
+    localEmbedding: {
+      enabled: localMode === 'auto',
+      model: localModel,
+      dir: (overrides.localModelDir ?? process.env.LOCAL_MODEL_DIR ?? '').trim() || null,
+      download: String(overrides.localModelDownload ?? process.env.LOCAL_MODEL_DOWNLOAD) !== 'false',
+      mirrors: mirrors.length ? mirrors : DEFAULT_MIRRORS,
+      threads: overrides.localEmbeddingThreads ?? parseIntEnv('LOCAL_EMBEDDING_THREADS', 1, 1, 8),
     },
     autoPurge: process.env.AUTO_PURGE_TRASH === 'true',
     trashRetentionDays,

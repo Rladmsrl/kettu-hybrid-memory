@@ -27,7 +27,7 @@ if (
 // Never consume a shell token, inherited database location or Compose project.
 for (const key of Object.keys(process.env)) {
   if (
-    /^(API_TOKEN|HOST|PORT|DB_PATH|PUBLIC_BASE_URL|ALLOW_.*|AI_.*|EMBEDDING_.*|AUTO_PURGE_TRASH|TRASH_RETENTION_DAYS|MAX_REVISIONS_PER_ENTRY|COMPOSE_.*|LOCAL_UID|LOCAL_GID)$/.test(
+    /^(API_TOKEN|HOST|PORT|DB_PATH|PUBLIC_BASE_URL|ALLOW_.*|AI_.*|EMBEDDING_.*|LOCAL_EMBEDDING.*|LOCAL_MODEL_.*|AUTO_PURGE_TRASH|TRASH_RETENTION_DAYS|MAX_REVISIONS_PER_ENTRY|COMPOSE_.*|LOCAL_UID|LOCAL_GID)$/.test(
       key,
     )
   )
@@ -110,5 +110,26 @@ if (start && docker) {
     },
   )
 } else if (start) {
+  // Built-in semantic search needs two runtime packages. Install them once; on failure the
+  // service still starts with keyword search, and `npm ci --omit=dev` can be run later.
+  const needsRuntime = ['onnxruntime-node', '@huggingface/tokenizers'].some(
+    (name) => !fs.existsSync('node_modules/' + name + '/package.json'),
+  )
+  if (
+    (process.env.EMBEDDING_MODE || 'off') === 'off' &&
+    process.env.LOCAL_EMBEDDING !== 'off' &&
+    needsRuntime &&
+    fs.existsSync('package-lock.json')
+  ) {
+    try {
+      execFileSync(
+        process.platform === 'win32' ? 'npm.cmd' : 'npm',
+        ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'],
+        { stdio: 'inherit' },
+      )
+    } catch {
+      console.warn('Could not install built-in semantic search packages. Keyword search stays available.')
+    }
+  }
   await import('../server/src/index.mjs')
 }

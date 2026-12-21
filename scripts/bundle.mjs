@@ -4,8 +4,10 @@ import { execFileSync } from 'node:child_process'
 
 const { version } = JSON.parse(readFileSync('package.json', 'utf8'))
 const manifest = JSON.parse(readFileSync('plugin/plugin.json', 'utf8'))
-if (!/^\d+\.\d+\.\d+$/.test(version) || manifest.version !== version)
-  throw new Error('Set matching release versions')
+const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'))
+const versions = [manifest.version, lock.version, lock.packages[''].version]
+if (!/^\d+\.\d+\.\d+$/.test(version) || versions.some((v) => v !== version))
+  throw new Error('Set matching versions in package.json, package-lock.json and plugin/plugin.json')
 
 // Catch stale marketplace links or missing release notes before uploading artifacts.
 const notes = readFileSync('CHANGELOG.md', 'utf8').split(/^# /m)
@@ -30,6 +32,7 @@ const name = 'kettu-hybrid-memory-' + version
 const files = [
   'package.json',
   'LICENSE',
+  'THIRD_PARTY_NOTICES.md',
   '.gitignore',
   '.github/workflows/release.yml',
   'OPERATIONS.md',
@@ -43,6 +46,7 @@ const files = [
   'server/web/controls.js',
   'server/web/usage.js',
   'docs/ai-setup.md',
+  'docs/local-semantic.md',
   'server/test/mock-models.mjs',
   'server/web/index.html',
   'README.md',
@@ -62,6 +66,8 @@ const files = [
   'scripts/benchmark.mjs',
   'scripts/import-kettu-memories.mjs',
   'scripts/reindex.mjs',
+  'scripts/fetch-model.mjs',
+  'package-lock.json',
   ...[
     'ai-schema',
     'connections',
@@ -79,6 +85,7 @@ const files = [
     'search',
     'service',
     'similar',
+    'local-semantic',
   ].map((n) => 'server/src/' + n + '.mjs'),
   ...[
     'intelligence',
@@ -88,6 +95,7 @@ const files = [
     'organize',
     'restart',
     'local-vector',
+    'local-semantic',
     'snapshot',
     'deployment',
   ].map((n) => 'server/test/' + n + '.test.mjs'),

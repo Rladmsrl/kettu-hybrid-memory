@@ -243,6 +243,16 @@ export class MemoryDatabase {
     this.clock = Date.now
     this.db.function('khm_now', () => this.recallTime ?? this.clock())
     this.transaction(() => installAI(this.db))
+    // Derived, rebuildable vectors for built-in semantic search. Additive table, schema stays 2.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS local_vectors (
+        pk      INTEGER PRIMARY KEY REFERENCES memories(pk) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        model   TEXT NOT NULL,
+        hash    TEXT NOT NULL,
+        vector  BLOB NOT NULL
+      );
+    `)
   }
 
   // Only wrap synchronous reads. One timestamp covers both sides of a scheduled
@@ -563,6 +573,24 @@ export class MemoryDatabase {
         CASE WHEN embedding_model = ? AND embedding_version = version
           AND length(embedding) = ? THEN embedding END AS vector
       FROM recalled WHERE scope_key = ? AND deleted_at IS NULL AND archived_at IS NULL
+    `,
+      )
+      .iterate(model, dimensions * 4, scopeKey)
+    for (const row of rows) {
+      row.vector = decodeVector(row.vector)
+      yield row
+    }
+  }
+
+  *searchLocalCandidates(scopeKey, model, dimensions) {
+    const rows = this.db
+      .prepare(
+        `
+      SELECT r.pk, r.version, r.id, r.title, r.description, r.body, r.updated_at, r.is_protected,
+        1 AS allowed,
+        CASE WHEN v.model = ? AND v.version = r.version AND length(v.vector) = ? THEN v.vector END AS vector
+      FROM recalled r LEFT JOIN local_vectors v ON v.pk = r.pk
+      WHERE r.scope_key = ? AND r.deleted_at IS NULL AND r.archived_at IS NULL
     `,
       )
       .iterate(model, dimensions * 4, scopeKey)

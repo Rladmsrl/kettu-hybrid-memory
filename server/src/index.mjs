@@ -3,6 +3,7 @@ import { MemoryDatabase } from './db.mjs'
 import { createEmbeddingClient } from './embeddings.mjs'
 import { createMemoryHttpServer } from './http.mjs'
 import { HybridMemoryService } from './service.mjs'
+import { createLocalSemanticEmbedder } from './local-semantic.mjs'
 
 const config = loadConfig()
 
@@ -20,7 +21,11 @@ const log = (level, msg) => {
 
 const db = new MemoryDatabase(config.dbPath)
 const embeddings = createEmbeddingClient(config.embedding, { log })
-const service = new HybridMemoryService({ db, embeddings, config })
+const localEmbedder =
+  config.localEmbedding.enabled && !config.embedding.enabled
+    ? createLocalSemanticEmbedder(config, log)
+    : null
+const service = new HybridMemoryService({ db, embeddings, config, localEmbedder, log })
 const server = createMemoryHttpServer({ service, config, log })
 
 // Retention is opt-in, including upgrades and restored snapshots.
@@ -57,6 +62,14 @@ const aiTimer = setInterval(() => {
 }, 750)
 aiTimer.unref()
 
+// Built-in semantic index: load the model in the background and keep vectors current.
+// Requests are served by keyword search until it is ready.
+service.local?.start()
+const localTimer = setInterval(() => {
+  service.local?.drain(256).catch((err) => log('warn', 'Local indexing failed: ' + err.message))
+}, 5000)
+localTimer.unref()
+
 server.listen(config.port, config.host, () => {
   const status = service.getStatus()
   log('info', `Listening on http://${config.host}:${server.address().port} (db: ${config.dbPath})`)
@@ -68,7 +81,8 @@ const shutdown = (sig) => {
   clearInterval(maintenanceTimer)
   clearInterval(purgeTimer)
   clearInterval(aiTimer)
-  service.ai.close()
+  clearInterval(localTimer)
+  service.close()
   server.close(() => {
     db.close()
     process.exit(0)

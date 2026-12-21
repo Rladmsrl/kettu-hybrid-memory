@@ -14,11 +14,14 @@ export function estimateUsage(roles, { writes = 0, searches = 0, history = null 
     chatInput: writes * guide.memory,
   }
   const queries = history ? 0 : searches
-  const summaries = enabled.has('chat') ? batch.chat : 0
+  const savedDecision = batch.saved?.decision
+  const savedChat = enabled.has('decision') ? batch.saved?.verified : batch.saved?.chat
+  const decisions = batch.eligible - (savedDecision?.calls ?? 0)
+  const summaries = enabled.has('chat') ? batch.chat - (savedChat?.calls ?? 0) : 0
   const checks = enabled.has('decision') ? summaries : 0
   const peers = history ? Math.min(3, Math.max(0, batch.eligible - 1)) : 3
   const sources = history && batch.chat < 2 ? 1 : 2
-  const sourceInput = batch.chatInput * sources
+  const sourceInput = (batch.chatInput - (savedChat?.input ?? 0)) * sources
   // Approximate the question scaffolding of judgmentRequest, plus a candidate
   // block per peer. The verification model also receives the draft and quotes.
   const estimates = {
@@ -28,10 +31,10 @@ export function estimateUsage(roles, { writes = 0, searches = 0, history = null 
     },
     rerank: { calls: queries, input: queries * (guide.query + 8 * guide.memory) },
     decision: {
-      calls: batch.eligible + checks,
+      calls: decisions + checks,
       input:
-        batch.decisionInput * (1 + peers) +
-        batch.eligible * (150 + 285 * peers) +
+        (batch.decisionInput - (savedDecision?.input ?? 0)) * (1 + peers) +
+        decisions * (150 + 285 * peers) +
         (checks ? sourceInput + checks * (guide.verification + guide.draft) : 0),
     },
     chat: {

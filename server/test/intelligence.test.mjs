@@ -10,11 +10,12 @@ import { pauseStagedPolicies } from '../src/organize.mjs'
 import { modelConfig, roles, answersFor } from '../src/models.mjs'
 import { blockedText, verifyDraft } from '../src/judgment.mjs'
 import { modelEnv, mockModels, scope, samples } from './mock-models.mjs'
+import { LocalEmbedder } from '../src/local-semantic.mjs'
 
 const project = { layer: 'project', projectKey: 'review' }
 function fixture(
   t,
-  { env = modelEnv, provider = mockModels, path = ':memory:', token = 'sample-auth' } = {},
+  { env = modelEnv, provider = mockModels, path = ':memory:', token = 'sample-auth', localEmbedder } = {},
 ) {
   let time = 1800000000000
   const db = new MemoryDatabase(path)
@@ -24,6 +25,7 @@ function fixture(
     config,
     db,
     now: () => time,
+    localEmbedder,
     fetchImpl: (url, init) => {
       calls.push({ url, params: JSON.parse(init.body) })
       assert.equal(init.redirect, 'error')
@@ -358,6 +360,41 @@ test('slow query aborts at 500ms, shape mismatch returns keywords, session conte
   assert.ok(performance.now() - start < 1700)
   stage = 2
   assert.equal((await f.service.list({ scope, query: '发布' })).fallback, 'invalid_response')
+})
+
+test('cloud mode falls back to built-in vectors for failed or private queries', async (t) => {
+  let broken = false
+  const toy = (text) => [/发布|上线|release/i.test(text) ? 1 : 0, /备份|backup/i.test(text) ? 1 : 0, 0.1]
+  const localEmbedder = new LocalEmbedder({
+    model: 'toy',
+    spec: { revision: 'toy', dimensions: 3, minSimilarity: 0.5, relatedSimilarity: 0.9 },
+    embedFn: toy,
+  })
+  const f = fixture(t, {
+    localEmbedder,
+    provider: (url, init) =>
+      broken ? Response.json({ data: [{ embedding: [1, 2] }] }) : mockModels(url, init),
+  })
+  await f.service.local.start()
+  await f.configure(['embedding'])
+  await f.service.create({ scope, id: 'ship', draft: { title: '生产环境每周五发布' } })
+  await f.service.create({ scope, id: 'keep', draft: { title: '数据库每天备份' } })
+  await f.drain()
+  await f.service.local.drain()
+  broken = true
+  const failed = await f.service.list({ scope, query: '什么时候上线' })
+  assert.equal(failed.fallback, 'invalid_response')
+  assert.equal(failed.mode, 'semantic')
+  assert.equal(failed.local, true)
+  assert.deepEqual(failed.items.map((r) => r.id), ['ship'])
+  // A query that must not leave the server can still use on-server vectors.
+  const before = f.calls.length
+  const secret = await f.service.list({ scope, query: 'API_KEY=abc 备份策略' })
+  assert.equal(secret.fallback, 'private')
+  assert.equal(secret.local, true)
+  assert.equal(secret.items[0].id, 'keep')
+  assert.equal(f.calls.length, before)
+  f.service.local.close()
 })
 
 test('queue resumes on restart, changed endpoints are quarantined, staged restore resets permission', async (t) => {
@@ -1078,10 +1115,20 @@ test('upgrade migrates historical grants only for previously selected roles', as
   await f.configure(['embedding', 'decision'])
   await f.service.create(samples[0])
   await f.drain()
-  f.db.db.exec('ALTER TABLE ai_allowed DROP COLUMN extras')
+  // Recreate the legacy schema, including the absence of the new dependent
+  // view and triggers. SQLite refuses to drop a column used by a trigger.
+  f.db.db.exec(`
+    DROP VIEW active_auto;
+    DROP TRIGGER ai_auto_invalidate;
+    DROP TRIGGER ai_auto_paused_version;
+    ALTER TABLE ai_auto DROP COLUMN paused_for;
+    ALTER TABLE ai_allowed DROP COLUMN extras;
+  `)
   f.close()
   const b = fixture(t, { path })
   assert.deepEqual((await b.ai('status')).policy.enabled, ['embedding', 'decision'])
+  assert.equal((await b.ai('status')).pausedAutomatic, 0)
+  assert.equal((await b.ai('status')).totalAutomatic, 1)
   await b.configure(roles)
   const row = b.db.getRow('global', samples[0].id)
   assert.ok(b.service.ai.allowed(row, 'decision'))
@@ -1342,6 +1389,232 @@ test('turning off either model withdraws its automatic effects and basic mode se
   await f.drain()
   assert.equal((await derived(f)).length, 0)
   assert.equal(f.calls.length, n)
+})
+
+test('basic mode pauses projections across restart and resumes only after matching history consent', async (t) => {
+  const { estimateUsage } = await import('../web/usage.js')
+  const dir = mkdtempSync(join(tmpdir(), 'khm-resume-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'memory.db')
+  const f = fixture(t, { path, provider: relationProvider('complements') })
+  await f.configure(roles)
+  await f.service.create(automaticRecord('a', '发布前检查服务配置。'))
+  await f.service.create(automaticRecord('b', '发布前备份数据库。'))
+  await f.drain()
+  const original = await derived(f)
+  const context = ctxRows(f)
+  assert.equal(original.length, 3)
+  assert.ok(context.some((row) => row.description.includes('备份数据库')))
+  const state = await f.configure([])
+  assert.equal(state.pausedAutomatic, 3)
+  assert.equal(state.totalAutomatic, 0)
+  assert.equal(state.automatic, 0)
+  assert.equal(state.vectors, 2)
+  assert.equal((await derived(f)).length, 0)
+  assert.ok(ctxRows(f).every((row) => !row.description))
+  for (const table of ['ai_allowed', 'ai_jobs', 'ai_reports', 'ai_verifications'])
+    assert.equal(f.db.db.prepare('SELECT count(*) AS n FROM ' + table).get().n, 0)
+  f.close()
+
+  const g = fixture(t, { path })
+  await g.configure(roles)
+  const st = await g.ai('status')
+  assert.equal(st.pausedAutomatic, 3)
+  assert.equal(st.counts.indexed, 0)
+  await g.ai('backfillVectors', { siteWide: true, proof: st.proof, revision: st.policy.revision })
+  assert.equal((await derived(g)).length, 0)
+  assert.ok(ctxRows(g).every((row) => !row.description))
+  assert.ok(!g.service.manage('info', { scope, id: 'a' }).item.automatic)
+  const history = (await g.ai('status', { estimate: true })).backfillEstimate
+  const forecast = estimateUsage(roles, { history })
+  assert.ok(Object.values(forecast).every((x) => x.calls === 0 && x.input === 0))
+  const restored = await g.configure(roles, true)
+  assert.equal(restored.queue.pending, 0)
+  assert.equal(restored.pausedAutomatic, 0)
+  assert.deepEqual(ctxRows(g), context)
+  assert.deepEqual(await derived(g), original)
+  await g.drain()
+  assert.equal(g.calls.length, 0)
+  await g.ai('undoAuto', {
+    revision: restored.policy.revision,
+    id: original.find((x) => x.kind === 'summary').id,
+  })
+  await g.configure([])
+  await g.configure(roles, true)
+  await g.drain()
+  assert.equal((await derived(g, 'summary')).length, 0)
+  assert.equal(g.calls.length, 0)
+})
+
+test('cache-only resume reuses projections without new historical jobs or text grants', async (t) => {
+  const f = fixture(t)
+  await f.configure(roles)
+  await f.service.create(samples[0])
+  await f.drain()
+  const old = await derived(f)
+  assert.equal(old.length, 2)
+  await f.configure([])
+  await f.service.create(samples[1])
+  const st = await f.ai('status')
+  const request = {
+    siteWide: true, roles, revision: st.policy.revision, proof: st.proof, restoreCached: true,
+  }
+  for (const invalid of [{ roles: [] }, { backfill: true }, { restoreCached: 'yes' }])
+    await assert.rejects(f.ai('configure', { ...request, ...invalid }), { code: 'invalid_params' })
+  await assert.rejects(f.ai('configure', { ...request, proof: 'old' }), { code: 'conflict' })
+  f.calls.length = 0
+  const restore = await f.ai('configure', request)
+  assert.equal(restore.counts.indexed, 1)
+  assert.equal(restore.counts.unindexed, 1)
+  assert.equal(restore.queue.pending, 0)
+  assert.deepEqual(await derived(f), old)
+  const first = f.db.getRow('global', samples[0].id)
+  assert.equal(f.service.ai.allowed(first), true)
+  for (const role of ['rerank', 'decision', 'chat'])
+    assert.equal(f.service.ai.allowed(first, role), false)
+  assert.equal(f.service.ai.allowed(f.db.getRow('global', samples[1].id)), false)
+  assert.deepEqual((await f.ai('sources', { revision: restore.policy.revision })).items, [])
+  await f.drain()
+  assert.equal(f.calls.length, 0)
+  await f.service.create(automaticRecord('new', '文档需要更新。'))
+  await f.drain()
+  assert.ok(f.calls.length > 0)
+  assert.doesNotMatch(JSON.stringify(f.calls), /每周三|每周五/)
+})
+
+test('losing one source of a cache-only summary never queues the surviving source', async (t) => {
+  const f = fixture(t)
+  const selected = ['embedding', 'chat']
+  await f.configure(selected)
+  const a = automaticRecord('a', '发布前检查服务配置。')
+  await f.service.create(a)
+  await f.service.create(automaticRecord('b', '发布前备份数据库。'))
+  await f.drain()
+  const off = await f.configure([])
+  const restored = await f.ai('configure', {
+    roles: selected, proof: off.proof, revision: off.policy.revision,
+    siteWide: true, restoreCached: true,
+  })
+  assert.equal(restored.queue.pending, 0)
+  assert.equal((await derived(f, 'summary'))[0].peer, 'b')
+  f.service.delete(a)
+  assert.equal((await derived(f, 'summary')).length, 0)
+  assert.equal((await f.ai('status')).queue.pending, 0)
+})
+
+test('paused results stay local during partial grants and only new sources require full processing', async (t) => {
+  const f = fixture(t)
+  await f.configure(roles)
+  await f.service.create(samples[0])
+  await f.drain()
+  const [oldScore] = await derived(f, 'score')
+  await f.configure([])
+  f.calls.length = 0
+  await f.service.create({ ...samples[1], scope: project })
+  await f.configure(['embedding', 'chat'], true)
+  await f.drain()
+  assert.equal((await f.ai('status')).pausedAutomatic, 1)
+  assert.equal((await derived(f, 'score')).length, 0)
+  assert.equal((await derived(f, 'summary'))[0].detail.verified, false)
+  assert.ok(!f.calls.some((c) => c.params.questions))
+  assert.equal(f.calls.filter((c) => c.params.input).length, 1)
+  f.calls.length = 0
+  await f.configure(roles, true)
+  await f.drain()
+  assert.equal((await derived(f, 'score'))[0].id, oldScore.id)
+  assert.equal((await derived(f, 'summary'))[0].detail.verified, true)
+  assert.equal(f.calls.filter((c) => c.params.questions?.importance).length, 1)
+  assert.equal(f.calls.filter((c) => c.params.input).length, 0)
+  await f.configure([])
+  pauseStagedPolicies(f.db)
+  assert.equal((await f.ai('status')).pausedAutomatic, 0)
+})
+
+test('resuming keeps duplicate folds scope-bound and never revives a dismissed pair', async (t) => {
+  const f = fixture(t)
+  const selected = ['embedding', 'decision']
+  await f.configure(selected)
+  for (const target of [scope, project]) {
+    await f.service.create({ ...samples[0], scope: target })
+    await f.service.create({ ...samples[0], scope: target, id: 'copy' })
+  }
+  await f.drain()
+  assert.equal(ctxRows(f).length, 1)
+  const before = f.calls.length
+  await f.configure([])
+  assert.equal(ctxRows(f).length, 2)
+  await f.configure(selected)
+  assert.equal(ctxRows(f).length, 2)
+  const ref = f.service.manage('info', samples[0]).item.ref
+  const peer = f.service.manage('info', { scope, id: 'copy' }).item.ref
+  f.service.manage('ignore', { scope, ref, peer })
+  await f.configure(selected, true)
+  await f.drain()
+  assert.equal(ctxRows(f).length, 2)
+  assert.equal(f.service.getSessionContext({ scope: project }).total, 1)
+  assert.equal(f.calls.length, before)
+})
+
+test('a changed or protected peer invalidates paused summaries without sending the old content', async (t) => {
+  for (const action of ['edit', 'protect', 'delete']) {
+    const f = fixture(t)
+    const selected = ['embedding', 'chat']
+    await f.configure(selected)
+    const a = automaticRecord('a', '发布前检查服务配置。')
+    const b = automaticRecord('b', '发布前备份数据库。')
+    await f.service.create(a)
+    await f.service.create(b)
+    await f.drain()
+    const [pair] = await derived(f, 'summary')
+    assert.equal(pair.peer, 'b')
+    await f.configure([])
+    f.calls.length = 0
+    if (action === 'edit') await f.service.update(automaticRecord('b', '发布前检查健康状态。'))
+    if (action === 'delete') f.service.delete(b)
+    if (action === 'protect')
+      f.service.manage('edit', {
+        scope, ref: f.service.manage('info', b).item.ref, changes: { protected: true },
+      })
+    const state = await f.ai('status')
+    assert.equal(state.pausedAutomatic, 0)
+    assert.equal(state.queue.pending, 0)
+    assert.equal(f.calls.length, 0)
+    await f.configure(selected, true)
+    await f.drain()
+    assert.ok((await derived(f)).every((effect) => effect.id !== pair.id))
+    assert.doesNotMatch(JSON.stringify([f.calls, ctxRows(f)]), /备份数据库/)
+  }
+})
+
+test('resuming checks model identity and verification roles, regenerating only missing work', async (t) => {
+  for (const mode of ['changed chat', 'no decision', 'unchanged']) {
+    const f = fixture(t)
+    await f.configure(roles)
+    await f.service.create(samples[0])
+    await f.drain()
+    const [summary] = await derived(f, 'summary')
+    const [score] = await derived(f, 'score')
+    await f.configure([])
+    f.calls.length = 0
+    if (mode === 'changed chat')
+      await f.ai('connection', {
+        role: 'chat', connectionRevision: (await f.ai('status')).connectionRevision,
+        url: modelEnv.AI_BASE_URL, model: 'other-chat', limit: 20,
+      })
+    const selected = mode === 'no decision' ? ['embedding', 'chat'] : roles
+    const { estimateUsage } = await import('../web/usage.js')
+    const history = (await f.ai('status', { estimate: true })).backfillEstimate
+    const estimate = estimateUsage(selected, { history })
+    await f.configure(selected, true)
+    await f.drain()
+    assert.equal(estimate.chat.calls, mode === 'unchanged' ? 0 : 1)
+    assert.equal(f.calls.length, estimate.chat.calls + (estimate.decision?.calls ?? 0))
+    const [current] = await derived(f, 'summary')
+    assert.equal(current.id === summary.id, mode === 'unchanged')
+    assert.equal(current.detail.verified, mode !== 'no decision')
+    const [rating] = await derived(f, 'score')
+    assert.equal(rating?.id, mode === 'no decision' ? undefined : score.id)
+  }
 })
 
 test('unverified drafts, cut quotes and fabricated digits never enter automatic session context', async (t) => {

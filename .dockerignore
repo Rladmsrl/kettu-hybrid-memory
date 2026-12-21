@@ -1,6 +1,10 @@
 **
 !package.json
+!package-lock.json
 !LICENSE
+!THIRD_PARTY_NOTICES.md
+!server/src/local-semantic.mjs
+!scripts/fetch-model.mjs
 !server/src/config.mjs
 !server/src/db.mjs
 !server/src/embeddings.mjs

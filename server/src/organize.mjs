@@ -106,6 +106,7 @@ function page(p) {
 export class Organizer {
   constructor(service, key) {
     this.ai = service.ai
+    this.local = service.local ?? null
     this.db = service.db
     this.sql = this.db.db
     this.key = key
@@ -127,11 +128,11 @@ export class Organizer {
     const where =
       ` FROM recalled m WHERE m.scope_key=? AND ${active}` +
       (decision
-        ? ` AND NOT EXISTS (SELECT 1 FROM ai_auto x WHERE x.pk=m.pk AND x.disabled=0
+        ? ` AND NOT EXISTS (SELECT 1 FROM active_auto x WHERE x.pk=m.pk
         AND x.kind IN ('duplicate','supersedes'))`
         : '')
     const rating = decision
-      ? "(SELECT json_extract(detail,'$.rating') FROM ai_auto WHERE pk=m.pk AND kind='score' AND disabled=0)"
+      ? "(SELECT json_extract(detail,'$.rating') FROM active_auto WHERE pk=m.pk AND kind='score')"
       : 'NULL'
     const order = ranking
       ? `m.is_protected DESC, coalesce(m.manual_score,
@@ -152,9 +153,9 @@ export class Organizer {
       const annotations = this.sql
         .prepare(
           `SELECT a.kind,a.pk,a.peer,m.id,m.version AS v1,p.id AS other,p.version AS v2,
-        json_extract(a.detail,'$.summary') AS summary FROM ai_auto a
+        json_extract(a.detail,'$.summary') AS summary FROM active_auto a
         JOIN memories m ON m.pk=a.pk JOIN memories p ON p.pk=a.peer
-        WHERE a.disabled=0 AND m.scope_key=? AND p.scope_key=?
+        WHERE m.scope_key=? AND p.scope_key=?
         AND (a.pk IN (SELECT value FROM json_each(?)) OR a.peer IN (SELECT value FROM json_each(?)))
         AND a.kind IN ('summary','conflict') ORDER BY a.id`,
         )
@@ -240,7 +241,7 @@ export class Organizer {
     ) {
       const auto = this.sql
         .prepare(
-          "SELECT json_extract(detail,'$.rating') AS rating FROM ai_auto WHERE pk=? AND kind='score' AND disabled=0",
+          "SELECT json_extract(detail,'$.rating') AS rating FROM active_auto WHERE pk=? AND kind='score'",
         )
         .get(row.pk)
       if (auto) {
@@ -361,14 +362,13 @@ export class Organizer {
     const items = []
     let total = 0
     const brief = (r) => ({ ref: reference(r), id: r.id, title: r.title, updatedAt: r.updated_at })
+    const matches = (a, b, evidence) =>
+      !query ||
+      [a.id, b.id, a.title, b.title, evidence?.key].some((t) => t?.toLowerCase().includes(query))
     function include(a, b, kind, evidence) {
       const key = pairKey(a.ref, b.ref)
       if (seen.has(key) || dismissed.has(key)) return
-      if (
-        query &&
-        ![a.id, b.id, a.title, b.title, evidence?.key].some((t) => t?.toLowerCase().includes(query))
-      )
-        return
+      if (!matches(a, b, evidence)) return
       seen.add(key)
       if (total++ >= offset && items.length < limit)
         items.push({ kind, evidence, left: a, right: b })
@@ -400,6 +400,33 @@ export class Organizer {
         if (!group.has(fact.value)) group.set(fact.value, item)
       }
     }
+    // Built-in semantic matching: nominate paraphrased duplicates and same-topic rules that
+    // the literal checks above miss. The fact rules still decide whether a pair conflicts.
+    const local = this.local
+    if (local?.ready) {
+      // Filter before taking the strongest pairs. Parse each candidate at most once.
+      const parsed = new Map()
+      const factsFor = (r) => {
+        if (!parsed.has(r.pk)) parsed.set(r.pk, facts(r))
+        return parsed.get(r.pk)
+      }
+      const evidenceFor = (a, b) => conflict(factsFor(a), factsFor(b))
+      const exclude = (a, b) => {
+        const key = pairKey(a, b)
+        return (
+          seen.has(key) || dismissed.has(key) ||
+          (a.title === b.title && a.description === b.description && a.body === b.body) ||
+          (!matches(a, b) && !matches(a, b, evidenceFor(a, b)))
+        )
+      }
+      for (const { a, b, cosine } of local.relatedPairs(this.key, { exclude })) {
+        const evidence = evidenceFor(a, b)
+        include(brief(a), brief(b), evidence ? 'conflict' : 'similar', {
+          ...(evidence ?? {}),
+          cosine: Math.round(cosine * 100) / 100,
+        })
+      }
+    }
     return { items, total, hasMore: offset + items.length < total }
   }
 
@@ -413,18 +440,23 @@ export class Organizer {
     const kind = exact ? 'exact' : evidence ? 'conflict' : 'similar'
     const unsafe = riskyDifference(a, b)
     const dismissed = this.dismissed().has(pairKey(a, b))
+    const local = this.local
+    const cosine = local?.ready ? local.similarity(a, b) : null
+    // A near-paraphrase may be merged by hand. Merging archives one side and can be undone.
+    const semantic = cosine !== null && cosine >= local.thresholds.mergeSimilarity
     const blocked =
       !!a.is_protected ||
       !!b.is_protected ||
       !!evidence ||
       unsafe ||
       dismissed ||
-      (!exact && !sameText && !closeText(a, b))
+      (!exact && !sameText && !closeText(a, b) && !semantic)
     const linked = (pk) => !!this.sql.prepare('SELECT 1 FROM memories WHERE merged_into=?').get(pk)
     return {
       kind,
       evidence,
       dismissed,
+      ...(cosine !== null ? { cosine: Math.round(cosine * 100) / 100 } : {}),
       canMerge: !blocked && !linked(b.pk),
       canReverse: !blocked && !linked(a.pk),
       left: this.describeActive(a),

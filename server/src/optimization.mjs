@@ -101,11 +101,100 @@ export class Optimization {
     this.sql = ai.sql
   }
 
+  // Bind results only to the roles that produced them. Changing Rerank, a quota
+  // or a key must not force a new summary. Verified and extractive summaries differ.
+  signatures() {
+    return {
+      decision: this.ai.authorization(['embedding', 'decision']),
+      chat: this.ai.authorization(['embedding', 'chat']),
+      verified: this.ai.authorization(['embedding', 'decision', 'chat']),
+    }
+  }
+
+  suspend(selected, changed) {
+    if (changed) {
+      // The current endpoints no longer identify the producers of these results.
+      this.sql.prepare('DELETE FROM ai_auto WHERE disabled=0 AND paused_for IS NULL').run()
+      return
+    }
+    const sig = this.signatures()
+    const decision = selected.includes('decision')
+    const chat = selected.includes('chat')
+    if (decision && chat) return
+    this.sql
+      .prepare(
+        `UPDATE ai_auto SET paused_for=CASE
+          WHEN kind<>'summary' THEN ?
+          WHEN json_extract(detail,'$.verified')=1 THEN ?
+          ELSE ? END
+         WHERE disabled=0 AND paused_for IS NULL`,
+      )
+      .run(decision ? null : sig.decision, sig.verified, chat ? null : sig.chat)
+  }
+
+  // Both sources must still be eligible, even when the caller only wants to
+  // restore a local projection and grants no permission to transmit the text.
+  reusable() {
+    const sig = this.signatures()
+    return this.sql
+      .prepare(
+        `SELECT a.id,a.pk,a.peer,a.kind,a.paused_for,m.version,p.version AS peer_version,
+                json_extract(a.detail,'$.verified') AS verified
+         FROM ai_auto a JOIN memories m ON m.pk=a.pk JOIN memories p ON p.pk=a.peer
+         WHERE a.disabled=0 AND a.paused_for IS NOT NULL AND m.scope_key=p.scope_key`,
+      )
+      .all()
+      .filter((row) => {
+        const type = row.kind !== 'summary' ? 'decision' : row.verified ? 'verified' : 'chat'
+        return (
+          row.paused_for === sig[type] &&
+          this.ai.eligibilityFor(row.pk, row.version).canSend &&
+          this.ai.eligibilityFor(row.peer, row.peer_version).canSend
+        )
+      })
+  }
+
+  // A paired summary covers two Chat jobs, but a score covers only its own record.
+  cachedJobs(results = this.reusable()) {
+    const jobs = { decision: new Set(), chat: new Set(), verified: new Set() }
+    for (const row of results) {
+      if (row.kind === 'score') jobs.decision.add(row.pk)
+      if (row.kind === 'summary') {
+        const summaries = row.verified ? jobs.verified : jobs.chat
+        summaries.add(row.pk)
+        summaries.add(row.peer)
+      }
+    }
+    return jobs
+  }
+
+  resume(enabled, { localOnly = false, results = this.reusable() } = {}) {
+    const decision = enabled.includes('decision')
+    const chat = enabled.includes('chat')
+    if (!decision && !chat) return
+    const restore = this.sql.prepare('UPDATE ai_auto SET paused_for=NULL WHERE id=?')
+    for (const row of results) {
+      if (row.kind === 'summary' ? chat && !!row.verified === decision : decision)
+        restore.run(row.id)
+    }
+    if (localOnly) return
+    // A Chat-only digest may have been produced while Decision was paused.
+    // On a full grant it must not mask a restored conflict or bypass verification.
+    if (decision && chat)
+      this.sql.prepare(`
+        DELETE FROM ai_auto WHERE disabled=0 AND kind='summary' AND paused_for IS NULL
+          AND json_extract(detail,'$.verified') IS NOT 1`).run()
+    // Incompatible results would otherwise block replacement via UNIQUE(pk,peer,kind).
+    this.sql.prepare(`
+      DELETE FROM ai_auto WHERE disabled=0 AND paused_for IS NOT NULL
+        AND (CASE WHEN kind='summary' THEN ? ELSE ? END)`).run(+chat, +decision)
+  }
+
   save(row, peer, kind, detail) {
     if (
       kind === 'conflict' &&
       this.sql
-        .prepare("SELECT 1 FROM ai_auto WHERE pk=? AND peer=? AND kind='supersedes' AND disabled=0")
+        .prepare("SELECT 1 FROM active_auto WHERE pk=? AND peer=? AND kind='supersedes'")
         .get(row.pk, peer.pk)
     )
       return
@@ -224,12 +313,12 @@ export class Optimization {
       r.body.trim() &&
       !this.sql
         .prepare(
-          "SELECT 1 FROM ai_auto WHERE (pk=? OR peer=?) AND kind='summary' AND (disabled=1 OR pk<>peer OR ?=0)",
+          "SELECT 1 FROM ai_auto WHERE (pk=? OR peer=?) AND kind='summary' AND paused_for IS NULL AND (disabled=1 OR pk<>peer OR ?=0)",
         )
         .get(r.pk, r.pk, +asPeer) &&
       !this.sql
         .prepare(
-          "SELECT 1 FROM ai_auto WHERE pk=? AND disabled=0 AND kind IN ('duplicate','supersedes')",
+          "SELECT 1 FROM active_auto WHERE pk=? AND kind IN ('duplicate','supersedes')",
         )
         .get(r.pk)
     if (!usable(row)) return
@@ -239,7 +328,7 @@ export class Optimization {
     const linked = (r) =>
       this.sql
         .prepare(
-          "SELECT 1 FROM ai_auto WHERE (pk=? OR peer=?) AND disabled=0 AND kind IN ('conflict','supersedes','duplicate')",
+          "SELECT 1 FROM active_auto WHERE (pk=? OR peer=?) AND kind IN ('conflict','supersedes','duplicate')",
         )
         .get(r.pk, r.pk)
     const pairable = (r) =>
@@ -374,7 +463,7 @@ export class Optimization {
   list(key, { offset = 0, limit = 20 } = {}) {
     const now = this.ai.now()
     const from =
-      ' FROM ai_auto a JOIN memories m ON m.pk=a.pk JOIN memories p ON p.pk=a.peer WHERE m.scope_key=? AND p.scope_key=? AND a.disabled=0'
+      ' FROM active_auto a JOIN memories m ON m.pk=a.pk JOIN memories p ON p.pk=a.peer WHERE m.scope_key=? AND p.scope_key=?'
     const total = this.sql.prepare('SELECT count(*) AS n' + from).get(key, key).n
     const items = this.sql
       .prepare(

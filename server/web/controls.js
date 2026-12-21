@@ -666,7 +666,9 @@ export function controls(ctx, data, action, explain) {
     const basic = mode(
       false,
       tr('基础模式', 'Basic'),
-      tr('关键词检索与本地规则', 'Keywords and local rules'),
+      data.localSemantic
+        ? tr('关键词 + 本地语义检索与规则，不外发', 'Keywords, on-server semantic search and rules')
+        : tr('关键词检索与本地规则', 'Keywords and local rules'),
     )
     const online = mode(
       true,
@@ -713,6 +715,12 @@ export function controls(ctx, data, action, explain) {
       'checkbox',
       false,
     )
+    const restore = input(
+      right,
+      tr('旧记忆仅恢复本机缓存，不补建', 'Restore cached results only, without backfill'),
+      'checkbox',
+      false,
+    )
     const info = add(right, 'time', '')
     let estimateGen = 0
     let estimateSnapshot = null
@@ -726,6 +734,7 @@ export function controls(ctx, data, action, explain) {
         state?.counts?.unindexed ?? 0,
         state?.counts?.unindexedPending ?? 0,
         state?.counts?.unindexedFailed ?? 0,
+        state?.pausedAutomatic ?? 0,
         ...[...(state?.usage || [])]
           .sort((a, b) => a.role.localeCompare(b.role))
           .map((u) => [u.role, u.calls]),
@@ -756,6 +765,7 @@ export function controls(ctx, data, action, explain) {
           }
           data.backfillEstimate = fresh.backfillEstimate
           data.counts = fresh.counts
+          data.pausedAutomatic = fresh.pausedAutomatic
           data.usage = fresh.usage
           liveKey = freshKey
           estimateSnapshot = {
@@ -816,13 +826,19 @@ export function controls(ctx, data, action, explain) {
               .filter(Boolean)
               .join('\n\n')
           : tr(
-              '停止全站模型请求，撤下自动优化，清除全站授权、任务与未采纳建议。保留已确认的变更和本地向量，已发送的数据无法撤回。',
-              'Stop all cloud requests and remove automatic optimizations, grants, tasks and pending suggestions across every scope. Keep accepted changes and cached vectors. Sent data cannot be recalled.',
+              '停止全站云端请求，清除外发授权、任务和未采纳建议。自动优化结果保存在本机，暂停用于会话。切回云端后，开启对应功能并选择仅恢复缓存，即可复用有效结果。原文、已确认的变更和向量缓存保留。已发送的数据无法撤回。',
+              'Stop cloud requests across all scopes and clear grants, jobs and pending suggestions. Automatic results stay on this server but stop affecting sessions. Enable the same features and choose cache-only restoration to reuse valid results. Originals, accepted changes and cached vectors stay intact. Sent data cannot be recalled.',
             )
         ask(
           cloud ? tr('确认允许外发', 'Allow sending data') : tr('切回基础模式', 'Switch to basic'),
           message,
-          action('configure', { roles, proof: data.proof, backfill: fill, siteWide: true }),
+          action('configure', {
+            roles,
+            proof: data.proof,
+            backfill: fill,
+            siteWide: true,
+            ...(cloud && restore.checked ? { restoreCached: true } : {}),
+          }),
           true,
         )
       },
@@ -836,13 +852,22 @@ export function controls(ctx, data, action, explain) {
         s.checked = cloud && picks.has(r)
       }
       backfill.parentNode.hidden = !cloud || !data.counts.total
+      restore.parentNode.hidden =
+        !cloud || !(data.pausedAutomatic || (!enabled.length && data.vectors))
       notes.replaceChildren()
       const roles = chosen()
       preview.update(roles, cloud && backfill.checked && !!data.backfillEstimate && !!estimateSnapshot)
       const note = (msg) => add(notes, 'li', msg)
       if (!cloud) {
         note(tr('搜索和整理都在本服务内完成。', 'Search and organization stay on this server.'))
-        note(tr('无需模型密钥，不产生模型调用。', 'No model keys or requests needed.'))
+        note(
+          data.localSemantic
+            ? tr(
+                '内置模型无需密钥，记忆、搜索词和向量留在本机。模型未就绪时使用关键词检索。',
+                'The built-in model keeps memories, queries and vectors on this server. Keyword search works while the model is unavailable.',
+              )
+            : tr('无需模型密钥，不产生模型调用。', 'No model keys or requests needed.'),
+        )
       } else if (!model.embedding.ready)
         note(
           tr('请先配置 Embedding，才能启用云端智能。', 'Connect Embedding to enable cloud mode.'),
@@ -871,11 +896,18 @@ export function controls(ctx, data, action, explain) {
                   'Verify authorized summaries. Preserve descriptions and skip summaries missing conditions.',
                 )
               : tr(
-                  '自动摘取原文完整句子。关闭 Decision 时撤下已复核的摘要。',
-                  'Use verbatim sentences. Turning off Decision removes previously verified summaries.',
+                  '自动摘取原文完整句子。关闭 Decision 时暂停使用已复核的摘要。',
+                  'Use verbatim sentences. Turning off Decision pauses previously verified summaries.',
                 ),
           )
       }
+      if (data.pausedAutomatic > 0)
+        note(
+          tr(
+            '已暂停 ' + data.pausedAutomatic + ' 项自动优化。开启对应功能后，可选择只恢复缓存或授权全库补建。',
+            data.pausedAutomatic + ' automatic optimizations paused. Enable matching features and choose cache only or full backfill.',
+          ),
+        )
       if (roles.includes('decision') || roles.includes('chat'))
         note(
           tr(
@@ -892,6 +924,11 @@ export function controls(ctx, data, action, explain) {
             '切换模式对全部范围（全局、所有项目与机器人）统一生效，无法按范围单独设置。',
             'Mode applies uniformly to every scope (global, projects and bots). Per-scope overrides are disabled.',
           )
+        : restore.checked
+          ? tr(
+              '仅在本机复用有效的云端向量和所选功能的优化结果。不会为旧记忆新增外发任务。搜索词及后续新增或修改的记忆仍按所选功能发送。',
+              'Reuse valid vectors and selected optimizations locally. No new jobs for history. Queries and new or edited memories still use the selected cloud features.',
+            )
         : backfill.checked
           ? !data.backfillEstimate || !estimateSnapshot
             ? tr('正在本地统计全库可补建的记忆…', 'Estimating eligible history across all scopes…')
@@ -905,7 +942,7 @@ export function controls(ctx, data, action, explain) {
                 : '') +
               tr('，可复用向量 ', ' · reusable vectors ') +
               (data.backfillEstimate.eligible - data.backfillEstimate.embedding) +
-              tr(' 条。重新授权并重建任务。', ' · renew access and rebuild jobs.')
+              tr(' 条。复用仍有效的自动优化结果，其余按需补建。', ' · reuse valid automatic results and process remaining work.')
           : policy.changed
             ? tr(
                 '重新授权将重置旧任务和建议。未勾选历史时只处理之后新增或修改的记忆。',
@@ -922,10 +959,12 @@ export function controls(ctx, data, action, explain) {
             legacy ||
             data.configLocked ||
             (backfill.checked && (!data.backfillEstimate || !estimateSnapshot)))) ||
-        (!changed && !(cloud && backfill.checked))
+        (!changed && !(cloud && (backfill.checked || restore.checked)))
       save.textContent =
         cloud && backfill.checked
           ? tr('确认授权并补建', 'Enable and backfill')
+          : cloud && restore.checked
+            ? tr('启用并恢复缓存', 'Enable and restore cache')
           : cloud && policy.changed
             ? tr('重新确认授权', 'Review & re-authorize')
             : cloud && !enabled.length
@@ -978,7 +1017,12 @@ export function controls(ctx, data, action, explain) {
       })
       button(live, tr('查看用量与记录 →', 'View usage & activity →'), () => selectTab('usage'))
     }
+    restore.onchange = () => {
+      if (restore.checked) backfill.checked = false
+      backfill.onchange()
+    }
     backfill.onchange = () => {
+      if (backfill.checked) restore.checked = false
       if (!backfill.checked) {
         estimateGen++
         data.backfillEstimate = null
