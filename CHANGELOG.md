@@ -1,3 +1,27 @@
+# 0.2.5
+
+适配 Kettu 0.1.98 插件能力，将混合记忆的日常浏览、跨范围搜索、划词存记忆与状态监控原生接入 Kettu 界面；服务端新增跨作用域检索接口并扩展作用域元数据。
+
+## 主要更新
+
+- **Kettu 全局搜索接入（`search.source`）**　在 Kettu 全局搜索框输入关键词即可同步检索自建记忆服务中的全部范围（支持中英文语义与关键词联合搜索），点击结果直达记忆详情页。
+- **消息与划词一键存记忆（`message.action`）**　在对话消息工具栏或划选任意文字时点击「存入混合记忆」，弹出原生表单预填标题、摘要、正文与当前会话所属项目（申请普通风险权限 `sessions.summary`，不读取对话正文），一键入库；超过 2,000 字的长摘录可保留全文（上限 8,000 字）。
+- **侧边栏混合记忆工作台（`sidebar.page` + `page` 视图）**　在侧边栏直接查看服务健康度与索引进度，跨范围搜索、按作用域筛选、分页浏览记忆，打开记忆详情查看原文、相似记忆与修订历史，并支持新建、编辑、软删除以及在回收站恢复或永久清除。
+- **总览健康度卡片（`overview.card`）**　在 Kettu 总览页展示活跃记忆分布、语义检索模式、索引进度与回收站条数，一键跳转侧边栏或新建记忆。
+- **状态徽章直白化**　将插件侧边栏、总览卡片与连接状态栏的 13 种服务/检索状态统一改写为通俗中英文描述（如「云端语义已就绪」「云端超时 · 改用本地语义」「本地语义已就绪」），一眼即可看清当前检索模式与回退原因。
+- **服务端跨范围检索与兼容**　新增 `POST /v1/memory/search-all` 支持跨全局、项目和机器人统一混合搜索（跨多范围检索自动跳过云端重排，确保不同范围内容不会拼入同一次外部重排请求）；`GET /v1/scopes` 新增 `details` 返回作用域名称与计数；云端查询向量超时由 500 ms 放宽至 1,200 ms，减少跨地域网络抖动导致的误回退；新版插件连接 0.2.4 服务端时仍可自动回退逐范围查询。
+
+## 安装与升级
+
+1. 需要 **Kettu 0.1.98 或更高版本**。升级插件时会提示新增普通风险权限 `sessions.summary`（用于在划词存记忆时自动匹配当前项目）。
+2. 从发布页下载 `kettu-hybrid-memory-0.2.5.tar.gz` 和配套的 `.sha256` 文件，校验后按原有方式升级服务端，或使用 Docker 镜像 `ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.5`。**升级前先备份数据库和私有配置。** 本次无数据库结构变更。
+
+[部署指南](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.5/README.md) · [内置语义搜索](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.5/docs/local-semantic.md) · [升级与备份](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.5/OPERATIONS.md) · [云端智能与用量](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.5/docs/ai-setup.md)
+
+## English
+
+Server and plugin 0.2.5 adopt Kettu 0.1.98's native plugin slots and page views: global Search integration (`search.source`), one-click message/selection capture (`message.action`) with automatic project pre-selection (`sessions.summary`, normal risk, no conversation reading), a full sidebar workspace (`sidebar.page`) with cross-scope browsing, rich memory details (body, similar entries and revision history), create/edit forms and trash management, an Overview status card (`overview.card`), and plain-language bilingual status badges across all search/fallback states. The server adds `POST /v1/memory/search-all` (skipping cloud reranking when spanning multiple scopes to preserve scope isolation), enriches `GET /v1/scopes` with scope `details`, and raises the cloud query embedding timeout from 500 ms to 1,200 ms to reduce transient cross-region fallbacks. Older 0.2.4 servers fall back gracefully to per-scope queries. No database schema changes. Requires Kettu 0.1.98+.
+
 # 0.2.4
 
 基础模式内置中文语义模型：不外发、零配置，就能用语义搜索、相似记忆提示和疑似重复与冲突核对。模型未就绪时自动使用关键词搜索。插件权限不变。

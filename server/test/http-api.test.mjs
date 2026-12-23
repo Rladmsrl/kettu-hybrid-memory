@@ -47,6 +47,9 @@ function loadKettuPluginSandbox({
   withConsole = true,
 }) {
   const listeners = new Map()
+  const storage = new Map()
+  const refreshedViews = []
+  let randomSeq = 0
   let lastStatus = null
   const kettu = {
     on(event, fn) {
@@ -69,6 +72,25 @@ function loadKettuPluginSandbox({
       if (name === 'status.set') {
         if (failStatusSet) throw new Error('status.set rejected')
         lastStatus = args[0]
+        return null
+      }
+      if (name === 'storage.get') {
+        return storage.has(args[0]) ? JSON.parse(JSON.stringify(storage.get(args[0]))) : null
+      }
+      if (name === 'storage.set') {
+        storage.set(args[0], JSON.parse(JSON.stringify(args[1])))
+        return null
+      }
+      if (name === 'storage.delete') {
+        storage.delete(args[0])
+        return null
+      }
+      if (name === 'random.bytes') {
+        randomSeq++
+        return `rand${randomSeq}abcdef0123456789`.slice(0, Math.max(8, (args[0] || 8) * 2))
+      }
+      if (name === 'views.refresh') {
+        refreshedViews.push(args[0]?.view || '*')
         return null
       }
       if (name === 'network.fetch') {
@@ -114,6 +136,7 @@ function loadKettuPluginSandbox({
       return out === undefined ? undefined : JSON.parse(JSON.stringify(out))
     },
     getStatusBanner: () => lastStatus,
+    getRefreshedViews: () => [...refreshedViews],
   }
 }
 
@@ -1134,4 +1157,393 @@ test('web session CRUD, optimistic version conflict protection, project name pre
   assert.match(appJs, /memory\/update/)
   assert.match(appJs, /memory\/delete/)
   assert.match(appJs, /trash\/purge/)
+})
+
+test('0.2.5 cross-scope search-all endpoint, scope details and Kettu 0.1.98 slots/views flow', async (t) => {
+  const srv = await startTestServer('tok-025')
+  t.after(() => srv.close())
+
+  // 1. Auth and validation on /v1/memory/search-all
+  assert.equal(
+    (await fetch(srv.baseUrl + '/v1/memory/search-all', { method: 'POST', body: '{}' })).status,
+    401,
+  )
+  const headers = {
+    authorization: 'Bearer ' + srv.token,
+    'content-type': 'application/json',
+  }
+  const badLayer = await fetch(srv.baseUrl + '/v1/memory/search-all', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ layer: 'invalid' }),
+  })
+  assert.equal(badLayer.status, 400)
+  const badScope = await fetch(srv.baseUrl + '/v1/memory/search-all', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ scopeKey: 'bad-prefix' }),
+  })
+  assert.equal(badScope.status, 400)
+  const blankProjectScope = await fetch(srv.baseUrl + '/v1/memory/search-all', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ scopeKey: 'project:   ' }),
+  })
+  assert.equal(blankProjectScope.status, 400)
+  const conflictingScope = await fetch(srv.baseUrl + '/v1/memory/search-all', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ layer: 'global', scopeKey: 'project:proj-web' }),
+  })
+  assert.equal(conflictingScope.status, 400)
+
+  // Seed global, project, and bot memories
+  await srv.service.create({
+    scope: { layer: 'global' },
+    id: 'release-day',
+    draft: { title: '每周五发布', description: '发版节奏约定', body: '每周五下午三点打包发布。' },
+  })
+  await srv.service.create({
+    scope: { layer: 'project', projectKey: 'proj-web', projectName: 'Web App' },
+    id: 'deploy-port',
+    draft: { title: '前端开发端口', description: '本地调试约定', body: '默认监听 5173，发布前核对环境。' },
+  })
+  await srv.service.create({
+    scope: { layer: 'bot', botId: 'ops-bot', botName: 'Ops Bot' },
+    id: 'alert-rule',
+    draft: { title: '告警静默窗口', description: '凌晨发布静默', body: '凌晨两点到四点不发低优先级告警。' },
+  })
+
+  // 2. /v1/scopes returns backward-compatible scopes array plus enriched details
+  const scopesRes = await (await fetch(srv.baseUrl + '/v1/scopes', { headers })).json()
+  assert.deepEqual(scopesRes.scopes, ['bot:ops-bot', 'global', 'project:proj-web'])
+  assert.equal(scopesRes.details.length, 3)
+  assert.equal(scopesRes.details.find((d) => d.scopeKey === 'project:proj-web').projectName, 'Web App')
+  assert.equal(scopesRes.details.find((d) => d.scopeKey === 'project:proj-web').activeCount, 1)
+
+  // 3. Cross-scope search-all matches across layers and supports layer/scopeKey filters
+  const allMatch = await (
+    await fetch(srv.baseUrl + '/v1/memory/search-all', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ query: '发布' }),
+    })
+  ).json()
+  assert.equal(allMatch.total, 3)
+  assert.equal(allMatch.items.length, 3)
+  assert.ok(allMatch.items.every((item) => item.scopeKey && item.layer))
+
+  const projOnly = await (
+    await fetch(srv.baseUrl + '/v1/memory/search-all', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ query: '发布', layer: 'project' }),
+    })
+  ).json()
+  assert.equal(projOnly.total, 1)
+  assert.equal(projOnly.items[0].id, 'deploy-port')
+  assert.equal(projOnly.items[0].projectName, 'Web App')
+
+  // 4. Plugin Kettu 0.1.98 slots & views end-to-end
+  const plugin = loadKettuPluginSandbox({ serverUrl: srv.baseUrl, apiToken: srv.token })
+
+  // 4a. search.source (slot.search) returns cross-scope hits opening memory-detail
+  assert.deepEqual(
+    await plugin.emit('slot.search', { id: 'memory-search', query: '   ', locale: 'zh-CN' }),
+    [],
+  )
+  const searchRows = await plugin.emit('slot.search', {
+    id: 'memory-search',
+    query: '发布',
+    locale: 'zh-CN',
+  })
+  assert.equal(searchRows.length, 3)
+  const projHit = searchRows.find((r) => r.open?.params?.id === 'deploy-port')
+  assert.equal(projHit.open.view, 'memory-detail')
+  assert.deepEqual(projHit.open.params, { layer: 'project', key: 'proj-web', id: 'deploy-port' })
+  assert.match(projHit.subtitle, /项目 · Web App/)
+
+  // 4b. overview.card shows compact health stats & quick actions
+  const card = await plugin.emit('view.data', { view: 'overview-card', locale: 'zh-CN' })
+  assert.equal(card.blocks[0].type, 'stats')
+  assert.equal(card.blocks[0].items[0].value, 3)
+  assert.equal(card.blocks[1].type, 'buttons')
+
+  // 4c. message.action (slot.run -> save-memory form -> create with projectKey & long body >2000 chars)
+  const longBody = '# 长篇发版总结\n核心结论摘要\n' + '详细内容。'.repeat(550)
+  assert.ok(Array.from(longBody).length > 2000)
+  const clipRes = await plugin.emit('slot.run', {
+    slot: 'message.action',
+    id: 'save-to-memory',
+    locale: 'zh-CN',
+    text: longBody,
+    session: {
+      id: 'sess-98',
+      agentId: 'codex',
+      title: '发版复盘',
+      projectKey: 'proj-new',
+      projectName: 'Brand New Repo',
+    },
+  })
+  assert.equal(clipRes.open.view, 'save-memory')
+  assert.ok(clipRes.open.params.draft)
+
+  const saveForm = await plugin.emit('view.data', {
+    view: 'save-memory',
+    params: clipRes.open.params,
+    locale: 'zh-CN',
+  })
+  const scopeField = saveForm.fields.find((f) => f.key === 'scope')
+  assert.equal(scopeField.value, 'project:proj-new')
+  assert.ok(scopeField.options.some((o) => o.value === 'project:proj-new' && o.label.includes('Brand New Repo')))
+  const titleField = saveForm.fields.find((f) => f.key === 'title')
+  assert.equal(titleField.value, '长篇发版总结')
+  const bodyField = saveForm.fields.find((f) => f.key === 'body')
+  assert.equal(Array.from(bodyField.value).length, 2000)
+  const keepFullField = saveForm.fields.find((f) => f.key === 'keepFull')
+  assert.equal(keepFullField.value, true)
+
+  const saved = await plugin.emit('view.action', {
+    view: 'save-memory',
+    action: 'save',
+    params: clipRes.open.params,
+    locale: 'zh-CN',
+    values: {
+      scope: 'project:proj-new',
+      title: titleField.value,
+      description: '完整保留长正文测试',
+      body: bodyField.value,
+      keepFull: true,
+    },
+  })
+  assert.match(saved.notice, /已存入混合记忆/)
+  assert.equal(saved.open.view, 'memory-detail')
+  const createdId = saved.open.params.id
+  const storedEntry = srv.service.get({
+    scope: { layer: 'project', projectKey: 'proj-new' },
+    id: createdId,
+  })
+  assert.equal(storedEntry.body, longBody)
+  assert.equal(storedEntry.source.agentId, 'codex')
+  assert.equal(storedEntry.source.sessionId, 'sess-98')
+
+  // 4d. memory-detail renders body & revisions; edit-memory preserves >2000-char body when keepLongBody=true
+  const detailView = await plugin.emit('view.data', {
+    view: 'memory-detail',
+    params: saved.open.params,
+    locale: 'zh-CN',
+  })
+  assert.equal(detailView.blocks[0].type, 'heading')
+  assert.ok(detailView.blocks.some((b) => b.type === 'disclosure' && b.id === 'revisions-disclosure'))
+
+  const editForm = await plugin.emit('view.data', {
+    view: 'edit-memory',
+    params: saved.open.params,
+    locale: 'zh-CN',
+  })
+  assert.ok(editForm.fields.some((f) => f.key === 'keepLongBody' && f.value === true))
+  const edited = await plugin.emit('view.action', {
+    view: 'edit-memory',
+    action: 'update',
+    params: saved.open.params,
+    locale: 'zh-CN',
+    values: {
+      title: '长篇发版总结（已改标题）',
+      description: '修改摘要不截断正文',
+      body: editForm.fields.find((f) => f.key === 'body').value,
+      keepLongBody: true,
+    },
+  })
+  assert.match(edited.notice, /已更新/)
+  const afterEdit = srv.service.get({
+    scope: { layer: 'project', projectKey: 'proj-new' },
+    id: createdId,
+  })
+  assert.equal(afterEdit.title, '长篇发版总结（已改标题）')
+  assert.equal(afterEdit.body, longBody)
+
+  // 4e. home sidebar page renders tabs, applies search filter, deletes to trash, restores from trash tab
+  const home1 = await plugin.emit('view.data', { view: 'home', locale: 'zh-CN' })
+  const tabsBlock = home1.blocks.find((b) => b.type === 'tabs' && b.id === 'home-tabs')
+  assert.equal(tabsBlock.tabs.length, 3)
+  const memTable1 = tabsBlock.tabs[0].blocks.find((b) => b.type === 'table' && b.id === 'memories-table')
+  assert.equal(memTable1.rows.length, 4)
+
+  await plugin.emit('view.action', {
+    view: 'home',
+    action: 'apply-filter',
+    locale: 'zh-CN',
+    values: { q: '5173', scope: 'all' },
+  })
+  const homeFiltered = await plugin.emit('view.data', {
+    view: 'home',
+    locale: 'zh-CN',
+    tables: { 'memories-table': { page: 5 } },
+  })
+  const filteredTable = homeFiltered.blocks
+    .find((b) => b.id === 'home-tabs')
+    .tabs[0].blocks.find((b) => b.id === 'memories-table')
+  assert.equal(filteredTable.paging.page, 1)
+  assert.equal(filteredTable.rows.length, 1)
+  assert.equal(filteredTable.rows[0].actions[0].open.params.id, 'deploy-port')
+
+  // Delete row from home table -> restore from home trash tab
+  const delNotice = await plugin.emit('view.action', {
+    view: 'home',
+    action: 'delete-memory',
+    row: filteredTable.rows[0].id,
+    locale: 'zh-CN',
+  })
+  assert.match(delNotice.notice, /移入回收站/)
+
+  const homeWithTrash = await plugin.emit('view.data', { view: 'home', locale: 'zh-CN' })
+  const trashTable = homeWithTrash.blocks
+    .find((b) => b.id === 'home-tabs')
+    .tabs[1].blocks.find((b) => b.id === 'trash-table')
+  assert.equal(trashTable.rows.length, 1)
+
+  const restoreNotice = await plugin.emit('view.action', {
+    view: 'home',
+    action: 'restore-trash',
+    row: trashTable.rows[0].id,
+    locale: 'zh-CN',
+  })
+  assert.match(restoreNotice.notice, /已恢复/)
+  assert.ok(plugin.getRefreshedViews().includes('overview-card'))
+
+  // 4f. Graceful fallback when connected to an older 0.2.4 server without /v1/memory/search-all
+  const fallbackPlugin = loadKettuPluginSandbox({
+    serverUrl: srv.baseUrl,
+    apiToken: srv.token,
+    mockFetch: async (url, init = {}) => {
+      if (url.endsWith('/v1/memory/search-all')) {
+        return { status: 404, headers: {}, body: JSON.stringify({ ok: false, code: 'not_found' }) }
+      }
+      const res = await fetch(url, {
+        method: init.method || 'GET',
+        headers: init.headers || {},
+        body: init.body,
+      })
+      return { status: res.status, headers: {}, body: await res.text() }
+    },
+  })
+  const fallbackRows = await fallbackPlugin.emit('slot.search', {
+    id: 'memory-search',
+    query: '5173',
+    locale: 'zh-CN',
+  })
+  assert.equal(fallbackRows.length, 1)
+  assert.equal(fallbackRows[0].open.params.id, 'deploy-port')
+
+  // 4g. Cross-scope local semantic search works across global, project and bot scopes
+  const { LocalEmbedder } = await import('../src/local-semantic.mjs')
+  const semDb = new MemoryDatabase(':memory:')
+  t.after(() => semDb.close())
+  const semCfg = loadConfig({
+    host: '127.0.0.1',
+    port: 0,
+    dbPath: ':memory:',
+    apiToken: 'tok-sem',
+    embeddingMode: 'off',
+    embeddingApiKey: '',
+  })
+  const embedder = new LocalEmbedder({
+    model: 'jina-v2-base-zh',
+    spec: { dimensions: 4, minSimilarity: 0.5, relatedSimilarity: 0.8, pooling: 'mean', revision: 'test1234' },
+    embedFn: async (text) =>
+      /上线|发布|周五|release/i.test(text) ? [1, 0, 0, 0] : [0, 1, 0, 0],
+  })
+  const semService = new HybridMemoryService({ db: semDb, config: semCfg, localEmbedder: embedder })
+  t.after(() => semService.close())
+  await semService.local.start()
+  await semService.create({
+    scope: { layer: 'global' },
+    id: 'g1',
+    draft: { title: '每周五发版', description: '约定', body: '周五固定打包' },
+  })
+  await semService.create({
+    scope: { layer: 'project', projectKey: 'p1', projectName: 'Alpha' },
+    id: 'p1',
+    draft: { title: 'release pipeline', description: 'CI', body: 'ship via github actions' },
+  })
+  await semService.create({
+    scope: { layer: 'bot', botId: 'b1', botName: 'Helper' },
+    id: 'b1',
+    draft: { title: '配色方案', description: 'UI', body: '浅色背景' },
+  })
+  await semService.local.drain()
+  const semHit = await semService.searchAll({ query: '什么时候上线' })
+  assert.equal(semHit.mode, 'semantic')
+  assert.equal(semHit.local, true)
+  assert.deepEqual(
+    semHit.items.map((x) => x.id).sort(),
+    ['g1', 'p1'],
+  )
+
+  // 4h. scopeDetails picks latest active projectName (not alphabetically max) & similar badge renders
+  let tClock = 1790000000000
+  srv.service.now = () => (tClock += 1000)
+  await srv.service.create({
+    scope: { layer: 'project', projectKey: 'proj-rename', projectName: 'Zeta Old' },
+    id: 'sim-a',
+    draft: { title: '发布检查流程', description: '步骤一二三', body: '发布前检查数据库备份与校验值。' },
+  })
+  await srv.service.create({
+    scope: { layer: 'project', projectKey: 'proj-rename', projectName: 'Alpha New' },
+    id: 'sim-b',
+    draft: { title: '发布检查流程', description: '步骤一二三', body: '发布前检查数据库备份与校验值。' },
+  })
+  const renamedScopes = await (await fetch(srv.baseUrl + '/v1/scopes', { headers })).json()
+  assert.equal(
+    renamedScopes.details.find((d) => d.scopeKey === 'project:proj-rename').projectName,
+    'Alpha New',
+  )
+  const simDetail = await plugin.emit('view.data', {
+    view: 'memory-detail',
+    params: { layer: 'project', key: 'proj-rename', id: 'sim-a' },
+    locale: 'zh-CN',
+  })
+  const simBox = simDetail.blocks.find((b) => b.id === 'similar-disclosure')
+  assert.ok(simBox)
+  assert.equal(simBox.blocks[0].rows[0].badges[0].text, '内容完全相同')
+
+  // 4i. Verify plain-language status badges across all server states
+  const badgeCases = [
+    [{ embeddingEnabled: false, embeddingState: 'off', embeddingMode: 'off' }, '仅关键词搜索'],
+    [{ embeddingEnabled: true, embeddingState: 'ready', embeddingMode: 'builtin' }, '本地语义已就绪'],
+    [{ embeddingEnabled: true, embeddingState: 'untested', embeddingMode: 'builtin', localSemantic: { state: 'downloading', indexed: 0 } }, '本地模型下载中'],
+    [{ embeddingEnabled: true, embeddingState: 'untested', embeddingMode: 'builtin', localSemantic: { state: 'loading', indexed: 0 } }, '本地模型加载中'],
+    [{ embeddingEnabled: true, embeddingState: 'unavailable', embeddingMode: 'builtin' }, '本地模型不可用 · 用关键词'],
+    [{ embeddingEnabled: true, embeddingState: 'ready', embeddingMode: 'remote', cloudMode: true }, '云端语义已就绪'],
+    [{ embeddingEnabled: true, embeddingState: 'untested', embeddingMode: 'remote', cloudMode: true }, '云端已配置 · 待首次查询'],
+    [{ embeddingEnabled: true, embeddingState: 'needs_consent', embeddingMode: 'remote', localSemantic: { state: 'ready', indexed: 2 } }, '云端待授权 · 用本地语义'],
+    [{ embeddingEnabled: true, embeddingState: 'missing_key', embeddingMode: 'remote' }, '云端配置有误 · 用关键词'],
+    [{ embeddingEnabled: true, embeddingState: 'timeout', embeddingMode: 'remote', cloudMode: true, localSemantic: { state: 'ready', indexed: 2 } }, '云端超时 · 用本地语义'],
+    [{ embeddingEnabled: true, embeddingState: 'auth', embeddingMode: 'remote', cloudMode: true }, '云端密钥无效 · 用关键词'],
+    [{ embeddingEnabled: true, embeddingState: 'limited', embeddingMode: 'remote', cloudMode: true, localSemantic: { state: 'ready', indexed: 2 } }, '云端限流 · 用本地语义'],
+    [{ embeddingEnabled: true, embeddingState: 'offline', embeddingMode: 'remote', cloudMode: true, localSemantic: { state: 'ready', indexed: 2 } }, '云端暂不可达 · 用本地语义'],
+  ]
+  for (const [override, expectedBadge] of badgeCases) {
+    const p = loadKettuPluginSandbox({
+      serverUrl: 'http://127.0.0.1:8787',
+      apiToken: 'tok',
+      mockFetch: async () => ({
+        status: 200,
+        headers: {},
+        body: JSON.stringify({
+          healthy: true,
+          version: '0.2.5',
+          apiVersion: 1,
+          summary: 'ok',
+          counts: { global: 2, project: 0, bot: 0 },
+          trashCount: 0,
+          embeddedCount: 2,
+          ...override,
+        }),
+      }),
+    })
+    const cardView = await p.emit('view.data', { view: 'overview-card', locale: 'zh-CN' })
+    assert.equal(cardView.blocks[0].items[1].value, expectedBadge)
+    assert.ok(cardView.blocks[0].items[1].value.length <= 40)
+  }
 })

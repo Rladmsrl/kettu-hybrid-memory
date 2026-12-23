@@ -61,6 +61,7 @@ const files = [
   'plugin/script.js',
   'plugin/LICENSE',
   'plugin/assets/icon.png',
+  'plugin/assets/sidebar-icon.svg',
   'scripts/icon.svg',
   'scripts/bundle.mjs',
   'scripts/benchmark.mjs',

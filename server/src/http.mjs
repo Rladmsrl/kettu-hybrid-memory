@@ -456,7 +456,10 @@ export function createMemoryHttpServer({ service, config, log = () => {} }) {
         return sendJson(res, 200, service.manage(action, await readJsonBody(req)))
       }
       if (method === 'GET' && url.pathname === '/v1/scopes') {
-        return sendJson(res, 200, { scopes: service.db.scopeKeys() })
+        return sendJson(res, 200, {
+          scopes: service.db.scopeKeys(),
+          details: service.db.scopeDetails(),
+        })
       }
       if (method === 'GET' && url.pathname === '/v1/status') {
         return sendJson(res, 200, service.getStatus())
@@ -471,6 +474,10 @@ export function createMemoryHttpServer({ service, config, log = () => {} }) {
       if (method === 'POST' && url.pathname === '/v1/memory/list') {
         const body = await readJsonBody(req)
         return sendJson(res, 200, await service.list(body))
+      }
+      if (method === 'POST' && url.pathname === '/v1/memory/search-all') {
+        const body = await readJsonBody(req)
+        return sendJson(res, 200, await service.searchAll(body))
       }
       if (method === 'POST' && url.pathname === '/v1/memory/get') {
         const body = await readJsonBody(req)

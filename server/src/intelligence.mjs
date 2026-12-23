@@ -264,30 +264,43 @@ export class Intelligence {
             )
           }
         : null,
-      embed: async (text) => {
+      embed: async (text, timeoutMs = 1200) => {
         if (blockedText(text) || this.containsKey(text)) {
           client.fallback = 'private'
           return null
         }
-        const row = this.sql
-          .prepare(`SELECT 1 FROM memories WHERE scope_key=? AND id=?`)
-          .get(key, text)
-        if (row) {
-          client.fallback = 'exact'
-          return null
+        const isSite = key === SITE
+        if (!isSite) {
+          const row = this.sql
+            .prepare(`SELECT 1 FROM memories WHERE scope_key=? AND id=?`)
+            .get(key, text)
+          if (row) {
+            client.fallback = 'exact'
+            return null
+          }
         }
         const dims = this.pool.dimensions
         const dimBytes = dims ? dims * 4 : null
         const hasEligibleIndexed = this.db.readAt(this.now(), () => {
-          for (const r of this.sql
-            .prepare(
-              `SELECT pk,version FROM recalled WHERE scope_key=? AND embedding_model=?
+          const stmt = isSite
+            ? this.sql.prepare(
+                `SELECT pk,version FROM recalled WHERE embedding_model=?
           AND embedding_version=version AND embedding IS NOT NULL
           AND length(embedding)>=4 AND length(embedding)%4=0
           AND (? IS NULL OR length(embedding)=?) AND is_protected=0
           AND EXISTS(SELECT 1 FROM ai_allowed a WHERE a.pk=recalled.pk AND a.version=recalled.version)`,
-            )
-            .iterate(key, model, dims, dimBytes)) {
+              )
+            : this.sql.prepare(
+                `SELECT pk,version FROM recalled WHERE scope_key=? AND embedding_model=?
+          AND embedding_version=version AND embedding IS NOT NULL
+          AND length(embedding)>=4 AND length(embedding)%4=0
+          AND (? IS NULL OR length(embedding)=?) AND is_protected=0
+          AND EXISTS(SELECT 1 FROM ai_allowed a WHERE a.pk=recalled.pk AND a.version=recalled.version)`,
+              )
+          const iter = isSite
+            ? stmt.iterate(model, dims, dimBytes)
+            : stmt.iterate(key, model, dims, dimBytes)
+          for (const r of iter) {
             if (this.eligibilityFor(r.pk, r.version).canSend) return true
           }
           return false
@@ -297,7 +310,13 @@ export class Intelligence {
           return null
         }
         try {
-          return await this.call(key, 'embedding', { input: text }, 500, p.revision)
+          return await this.call(
+            key,
+            'embedding',
+            { input: text },
+            Math.min(timeoutMs ?? 1200, 1200),
+            p.revision,
+          )
         } catch (e) {
           client.fallback = e.code || 'offline'
           return null

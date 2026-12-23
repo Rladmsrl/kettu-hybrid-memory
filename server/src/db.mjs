@@ -85,6 +85,17 @@ export function scopeKeyOf(scope) {
   throw new Error(`Invalid scope layer: ${String(scope?.layer)}`)
 }
 
+function scopeWhere(filter, alias = '') {
+  if (typeof filter === 'string') {
+    return { sql: `${alias}scope_key = ?`, args: [filter] }
+  }
+  if (filter && typeof filter === 'object') {
+    if (filter.scopeKey) return { sql: `${alias}scope_key = ?`, args: [filter.scopeKey] }
+    if (filter.layer) return { sql: `${alias}layer = ?`, args: [filter.layer] }
+  }
+  return { sql: '1 = 1', args: [] }
+}
+
 export class MemoryDatabase {
   constructor(dbPath) {
     if (dbPath !== ':memory:') {
@@ -545,26 +556,28 @@ export class MemoryDatabase {
       .all(scopeKey, id, limit)
   }
 
-  listActiveByScope(scopeKey, offset = 0, limit = 50) {
+  listActiveByScope(scopeFilter, offset = 0, limit = 50) {
+    const where = scopeWhere(scopeFilter)
     const total = Number(
       this.db
         .prepare(
-          'SELECT COUNT(*) AS cnt FROM recalled WHERE scope_key = ? AND deleted_at IS NULL AND archived_at IS NULL',
+          `SELECT COUNT(*) AS cnt FROM recalled WHERE ${where.sql} AND deleted_at IS NULL AND archived_at IS NULL`,
         )
-        .get(scopeKey)?.cnt ?? 0,
+        .get(...where.args)?.cnt ?? 0,
     )
     const rows = this.db
       .prepare(
         `SELECT pk, version, id, title, description, updated_at FROM recalled
-         WHERE scope_key = ? AND deleted_at IS NULL AND archived_at IS NULL
+         WHERE ${where.sql} AND deleted_at IS NULL AND archived_at IS NULL
          ORDER BY updated_at DESC, pk DESC
          LIMIT ? OFFSET ?`,
       )
-      .all(scopeKey, limit, offset)
+      .all(...where.args, limit, offset)
     return { rows, total }
   }
 
-  *searchCandidates(scopeKey, model, dimensions) {
+  *searchCandidates(scopeFilter, model, dimensions) {
+    const where = scopeWhere(scopeFilter)
     const rows = this.db
       .prepare(
         `
@@ -572,17 +585,18 @@ export class MemoryDatabase {
         EXISTS(SELECT 1 FROM ai_allowed a WHERE a.pk=recalled.pk AND a.version=recalled.version) AS allowed,
         CASE WHEN embedding_model = ? AND embedding_version = version
           AND length(embedding) = ? THEN embedding END AS vector
-      FROM recalled WHERE scope_key = ? AND deleted_at IS NULL AND archived_at IS NULL
+      FROM recalled WHERE ${where.sql} AND deleted_at IS NULL AND archived_at IS NULL
     `,
       )
-      .iterate(model, dimensions * 4, scopeKey)
+      .iterate(model, dimensions * 4, ...where.args)
     for (const row of rows) {
       row.vector = decodeVector(row.vector)
       yield row
     }
   }
 
-  *searchLocalCandidates(scopeKey, model, dimensions) {
+  *searchLocalCandidates(scopeFilter, model, dimensions) {
+    const where = scopeWhere(scopeFilter, 'r.')
     const rows = this.db
       .prepare(
         `
@@ -590,34 +604,36 @@ export class MemoryDatabase {
         1 AS allowed,
         CASE WHEN v.model = ? AND v.version = r.version AND length(v.vector) = ? THEN v.vector END AS vector
       FROM recalled r LEFT JOIN local_vectors v ON v.pk = r.pk
-      WHERE r.scope_key = ? AND r.deleted_at IS NULL AND r.archived_at IS NULL
+      WHERE ${where.sql} AND r.deleted_at IS NULL AND r.archived_at IS NULL
     `,
       )
-      .iterate(model, dimensions * 4, scopeKey)
+      .iterate(model, dimensions * 4, ...where.args)
     for (const row of rows) {
       row.vector = decodeVector(row.vector)
       yield row
     }
   }
 
-  searchFts(scopeKey, query) {
+  searchFts(scopeFilter, query) {
     const expr = buildFtsQuery(query)
     if (!expr) return []
+    const where = scopeWhere(scopeFilter, 'm.')
     return this.db
       .prepare(
         `
       SELECT m.pk, bm25(memories_fts, 4.0, 2.0, 1.0, 2.5) AS score
       FROM memories_fts f JOIN recalled m ON m.pk = f.rowid
-      WHERE memories_fts MATCH ? AND m.scope_key = ? AND m.deleted_at IS NULL AND m.archived_at IS NULL
+      WHERE memories_fts MATCH ? AND ${where.sql} AND m.deleted_at IS NULL AND m.archived_at IS NULL
       ORDER BY score ASC, m.updated_at DESC, m.pk DESC
     `,
       )
-      .all(expr, scopeKey)
+      .all(expr, ...where.args)
   }
 
-  activePage(scopeKey, candidates) {
+  activePage(scopeFilter, candidates) {
     if (!candidates.length) return []
     // CROSS JOIN keeps the small page outermost for indexed PK lookups.
+    const where = scopeWhere(scopeFilter, 'm.')
     const ids = candidates.map(({ pk, version }) => [pk, version])
     return this.db
       .prepare(
@@ -625,11 +641,11 @@ export class MemoryDatabase {
       SELECT m.* FROM json_each(?) AS page
       CROSS JOIN recalled m ON m.pk = json_extract(page.value, '$[0]')
         AND m.version = json_extract(page.value, '$[1]')
-      WHERE m.scope_key = ? AND m.deleted_at IS NULL AND m.archived_at IS NULL
+      WHERE ${where.sql} AND m.deleted_at IS NULL AND m.archived_at IS NULL
       ORDER BY page.key
     `,
       )
-      .all(JSON.stringify(ids), scopeKey)
+      .all(JSON.stringify(ids), ...where.args)
   }
 
   async rebuildVectors(embeddings) {
@@ -688,6 +704,93 @@ export class MemoryDatabase {
       )
       .all()
       .map((row) => row.scope_key)
+  }
+
+  scopeDetails() {
+    const rows = this.db
+      .prepare(
+        `SELECT scope_key, layer,
+                MAX(project_key) AS project_key,
+                (SELECT m2.project_name FROM memories m2
+                 WHERE m2.scope_key = memories.scope_key AND m2.project_name IS NOT NULL
+                 ORDER BY (m2.deleted_at IS NULL AND m2.archived_at IS NULL) DESC, m2.updated_at DESC, m2.pk DESC
+                 LIMIT 1) AS project_name,
+                MAX(bot_id) AS bot_id,
+                (SELECT m2.bot_name FROM memories m2
+                 WHERE m2.scope_key = memories.scope_key AND m2.bot_name IS NOT NULL
+                 ORDER BY (m2.deleted_at IS NULL AND m2.archived_at IS NULL) DESC, m2.updated_at DESC, m2.pk DESC
+                 LIMIT 1) AS bot_name,
+                COUNT(*) FILTER (WHERE deleted_at IS NULL AND archived_at IS NULL) AS active_count,
+                MAX(CASE WHEN deleted_at IS NULL AND archived_at IS NULL THEN updated_at END) AS last_updated_at
+         FROM memories
+         GROUP BY scope_key, layer`,
+      )
+      .all()
+    const byKey = new Map()
+    for (const row of rows) {
+      byKey.set(row.scope_key, {
+        scopeKey: row.scope_key,
+        layer: row.layer,
+        projectKey: row.project_key ?? null,
+        projectName: row.project_name ?? null,
+        botId: row.bot_id ?? null,
+        botName: row.bot_name ?? null,
+        activeCount: Number(row.active_count ?? 0),
+        lastUpdatedAt: row.last_updated_at == null ? null : Number(row.last_updated_at),
+      })
+    }
+    const order = { global: 0, project: 1, bot: 2 }
+    const out = []
+    for (const scopeKey of this.scopeKeys()) {
+      const existing = byKey.get(scopeKey)
+      if (existing) {
+        out.push(existing)
+        continue
+      }
+      if (scopeKey === 'global') {
+        out.push({
+          scopeKey,
+          layer: 'global',
+          projectKey: null,
+          projectName: null,
+          botId: null,
+          botName: null,
+          activeCount: 0,
+          lastUpdatedAt: null,
+        })
+      } else if (scopeKey.startsWith('project:')) {
+        const projectKey = scopeKey.slice('project:'.length)
+        out.push({
+          scopeKey,
+          layer: 'project',
+          projectKey,
+          projectName: projectKey,
+          botId: null,
+          botName: null,
+          activeCount: 0,
+          lastUpdatedAt: null,
+        })
+      } else if (scopeKey.startsWith('bot:')) {
+        const botId = scopeKey.slice('bot:'.length)
+        out.push({
+          scopeKey,
+          layer: 'bot',
+          projectKey: null,
+          projectName: null,
+          botId,
+          botName: botId,
+          activeCount: 0,
+          lastUpdatedAt: null,
+        })
+      }
+    }
+    out.sort(
+      (a, b) =>
+        (order[a.layer] ?? 9) - (order[b.layer] ?? 9) ||
+        b.activeCount - a.activeCount ||
+        a.scopeKey.localeCompare(b.scopeKey),
+    )
+    return out
   }
 
   exportAll(includeDeleted = false, includeArchived = false) {

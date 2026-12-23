@@ -331,7 +331,7 @@ test('provider failures stay isolated, malformed answers fail closed, budget sur
   )
 })
 
-test('slow query aborts at 500ms, shape mismatch returns keywords, session context stays synchronous', async (t) => {
+test('slow query aborts at 1200ms, shape mismatch returns keywords, session context stays synchronous', async (t) => {
   let stage = 0
   const f = fixture(t, {
     provider: (url, init) => {

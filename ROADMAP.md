@@ -1,6 +1,6 @@
 # 记忆整理与后续计划 / Roadmap
 
-0.2.4 让基础模式自带不外发的[内置语义搜索](docs/local-semantic.md)，覆盖语义检索、相似项和疑似重复核对。0.2.3 在基础模式的记忆合并、重要性评分、冲突核对、过期管理与可选云端自动整理之上，统一了全站云端智能授权与一键旧数据补索引，并补齐管理后台持久化登录、新建/编辑/删除记忆、回收站永久清除及跳过原因展示。参见[更新日志](CHANGELOG.md)、[部署说明](README.md)和[升级与回退](OPERATIONS.md)。请用合成数据或可回滚的副本演练，升级前创建独立快照。
+0.2.5 适配 Kettu 0.1.98 插件槽位与页面视图，将全局搜索、划词存记忆、侧边栏工作台与总览卡片原生接入 Kettu 界面，并新增服务端跨范围搜索接口。0.2.4 让基础模式自带不外发的[内置语义搜索](docs/local-semantic.md)，覆盖语义检索、相似项和疑似重复核对。0.2.3 在基础模式的记忆合并、重要性评分、冲突核对、过期管理与可选云端自动整理之上，统一了全站云端智能授权与一键旧数据补索引，并补齐管理后台持久化登录、新建/编辑/删除记忆、回收站永久清除及跳过原因展示。参见[更新日志](CHANGELOG.md)、[部署说明](README.md)和[升级与回退](OPERATIONS.md)。请用合成数据或可回滚的副本演练，升级前创建独立快照。
 
 ## 可选的云端智能
 
@@ -25,8 +25,8 @@
 
 ## 宿主接口与后续计划
 
-Kettu 0.1.77 的 memoryBackend 提供 getStatus、getSessionContext、list、get、create、update、delete。范围为 global、project、bot。标题、描述、正文上限为 80、200、8000 个字符。list 查询最多 200 个字符，每页最多 100 条。会话启动时仅获得 scope、maxBytes 和可选 projectName，按字节预算返回最多 200 条摘要。插件对上下文和状态请求分别限时 1.2 秒和 4 秒。仅申请 network.custom。
+Kettu 0.1.98 在 memoryBackend（getStatus、getSessionContext、list、get、create、update、delete，范围 global、project、bot；标题、描述、正文上限 80、200、8000 字符）之上，提供了 `search.source`、`message.action`、`sidebar.page`、`overview.card` 等原生槽位和声明式 `page` 视图。0.2.5 插件申请 `network.custom` 与普通风险权限 `sessions.summary`（仅用于划词存记忆时自动匹配当前项目，不读取对话正文）。
 
-**随对话主动召回**仍待宿主支持。启动钩子缺少当前对话文本。session.beforeSend 和 prompt.attach 无法保证每轮、Bot 或精确范围。读取内容需要 sessions.content，摘要需 sessions.summary。后续需明确授权，并验证范围映射、最小摘要、来源和提示注入防护。拒绝授权、超时或映射不明时应保持原提示不变，不阻塞、不外发。
+**随对话主动召回**仍待宿主提供稳定的每轮触发机制与明确授权。读取对话正文需要高风险权限 `sessions.content`，后续如接入需单独验证范围映射、最小摘要、来源与提示注入防护；拒绝授权、超时或映射不明时应保持原提示不变，不阻塞、不外发。
 
-Version 0.2.1 covers both planned milestones. Merging, expiry and cleanup are independently opt-in. Local conflict rules only suggest pairs for review. Conversational recall is tentative and depends on reliable host permissions and scope mapping. No conversation access has been added.
+Version 0.2.5 adopts Kettu 0.1.98 native slots and views while keeping conversation body reading off (`sessions.summary` only pre-selects the current project when saving from a message). Conversational auto-recall remains tentative and depends on reliable per-turn hooks and explicit user consent.

@@ -424,6 +424,102 @@ export class HybridMemoryService {
     }
   }
 
+  async searchAll(payload = {}) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new MemoryServiceError('invalid_params', 'payload must be an object')
+    }
+    let layer = null
+    if (payload.layer != null && payload.layer !== '') {
+      if (!VALID_LAYERS.has(payload.layer)) {
+        throw new MemoryServiceError('invalid_params', 'layer must be global, project, or bot')
+      }
+      layer = payload.layer
+    }
+    let scopeKey = null
+    if (payload.scopeKey != null && payload.scopeKey !== '') {
+      const cleaned = validKey(payload.scopeKey)
+      let parsedLayer = null
+      if (cleaned === 'global') {
+        parsedLayer = 'global'
+      } else if (cleaned.startsWith('project:')) {
+        const keyPart = validKey(cleaned.slice('project:'.length))
+        if (keyPart && charLen(keyPart) <= LIMITS.maxProjectKeyChars) parsedLayer = 'project'
+      } else if (cleaned.startsWith('bot:')) {
+        const botPart = validKey(cleaned.slice('bot:'.length))
+        if (botPart && charLen(botPart) <= LIMITS.maxBotIdChars) parsedLayer = 'bot'
+      }
+      if (!parsedLayer) {
+        throw new MemoryServiceError('invalid_params', 'Invalid scopeKey')
+      }
+      if (layer && layer !== parsedLayer) {
+        throw new MemoryServiceError('invalid_params', 'scopeKey does not match layer')
+      }
+      scopeKey = cleaned
+    }
+    const offset =
+      typeof payload.offset === 'number' && Number.isInteger(payload.offset) && payload.offset >= 0
+        ? payload.offset
+        : 0
+    const rawLimit =
+      typeof payload.limit === 'number' && Number.isInteger(payload.limit) && payload.limit > 0
+        ? payload.limit
+        : 20
+    const limit = Math.min(rawLimit, LIMITS.maxListLimit)
+    const query =
+      typeof payload.query === 'string'
+        ? Array.from(payload.query).slice(0, LIMITS.maxQueryChars).join('')
+        : ''
+
+    const filter = scopeKey ? { scopeKey } : layer ? { layer } : null
+    const client = this.ai.client(scopeKey || '*')
+    // Never batch entries from multiple scopes into a single external cloud rerank request.
+    if (client && !scopeKey && client.rerank) client.rerank = null
+    const localClient = this.local?.client() ?? null
+    const privateQuery =
+      client?.scoped &&
+      typeof payload.query === 'string' &&
+      (blockedText(payload.query) || this.ai.containsKey(payload.query))
+    const primary = privateQuery ? localClient : (client ?? localClient)
+    const search = (embeddings) =>
+      hybridSearch({ db: this.db, embeddings, scopeKey: filter, query, offset, limit })
+    let result = await search(primary)
+    let usedLocal = !!localClient && primary === localClient
+    if (
+      client?.scoped &&
+      !privateQuery &&
+      localClient &&
+      result.mode !== 'semantic' &&
+      client.fallback &&
+      client.fallback !== 'exact'
+    ) {
+      result = await search(localClient)
+      usedLocal = true
+    }
+
+    return {
+      items: result.rows.map((row) => ({
+        scopeKey: row.scope_key,
+        layer: row.layer,
+        projectKey: row.project_key ?? null,
+        projectName: row.project_name ?? null,
+        botId: row.bot_id ?? null,
+        botName: row.bot_name ?? null,
+        version: Number(row.version),
+        protected: Boolean(row.is_protected),
+        ...this.toKettuEntry(row),
+      })),
+      hasMore: result.hasMore,
+      total: result.total,
+      mode: result.mode,
+      ...(usedLocal && result.mode === 'semantic' ? { local: true } : {}),
+      ...(result.reranked ? { reranked: true } : {}),
+      ...(client?.rerankIssue ? { rerankIssue: client.rerankIssue } : {}),
+      ...(privateQuery || client?.fallback
+        ? { fallback: privateQuery ? 'private' : client.fallback }
+        : {}),
+    }
+  }
+
   get(payload) {
     const scope = validateScope(payload?.scope)
     const id = validateId(payload?.id)
