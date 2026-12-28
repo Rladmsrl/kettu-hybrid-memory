@@ -42,6 +42,7 @@ function loadKettuPluginSandbox({
   serverUrl,
   apiToken,
   mockFetch,
+  compose,
   appLocale,
   failStatusSet = false,
   withConsole = true,
@@ -57,6 +58,7 @@ function loadKettuPluginSandbox({
       return () => listeners.delete(event)
     },
     async call(name, ...args) {
+      if (name === 'ui.compose' && compose) return compose(JSON.parse(JSON.stringify(args[0])))
       if (name === 'app.locale') {
         if (appLocale !== undefined) return appLocale
         throw new Error('app.locale not configured')
@@ -136,6 +138,8 @@ function loadKettuPluginSandbox({
       return out === undefined ? undefined : JSON.parse(JSON.stringify(out))
     },
     getStatusBanner: () => lastStatus,
+    storage,
+    listeners,
     getRefreshedViews: () => [...refreshedViews],
   }
 }
@@ -1546,4 +1550,250 @@ test('0.2.5 cross-scope search-all endpoint, scope details and Kettu 0.1.98 slot
     assert.equal(cardView.blocks[0].items[1].value, expectedBadge)
     assert.ok(cardView.blocks[0].items[1].value.length <= 40)
   }
+})
+
+test('createMemoryHttpServer configures reverse-proxy-safe keepAliveTimeout and headersTimeout', async (t) => {
+  const config = loadConfig({
+    host: '127.0.0.1',
+    port: 0,
+    dbPath: ':memory:',
+    apiToken: 'tok-timeout-check',
+    embeddingMode: 'off',
+    embeddingApiKey: '',
+  })
+  const db = new MemoryDatabase(':memory:')
+  const embeddings = createEmbeddingClient(config.embedding)
+  const service = new HybridMemoryService({ db, embeddings, config })
+  const server = createMemoryHttpServer({ service, config })
+  t.after(async () => {
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    db.close()
+  })
+  assert.equal(server.keepAliveTimeout, 65_000)
+  assert.equal(server.headersTimeout, 66_000)
+  assert.ok(server.headersTimeout > server.keepAliveTimeout)
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/healthz`)
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('keep-alive'), 'timeout=65')
+})
+
+test('0.2.6 exposes opt-in actions with unchanged permissions and no per-message hooks', () => {
+  const manifest = JSON.parse(fs.readFileSync('plugin/plugin.json', 'utf8'))
+  const { slots, views, permissions, kettu, mentions } = manifest.extensions['sh.kettu']
+  assert.equal(manifest.version, JSON.parse(fs.readFileSync('package.json', 'utf8')).version)
+  assert.equal(kettu, '>=0.1.98')
+  assert.deepEqual(permissions, ['network.custom', 'sessions.summary'])
+  assert.equal(mentions, undefined)
+  const plugin = loadKettuPluginSandbox({})
+  assert.equal(plugin.listeners.has('session.beforeSend'), false)
+  assert.equal(new Set(slots.map((s) => s.id)).size, slots.length)
+  for (const slot of slots) {
+    if (slot.view) assert.ok(views.some((v) => v.id === slot.view && !v.page))
+  }
+  const entry = (name) => slots.find((s) => s.slot === name)
+  assert.equal(entry('usage.card').view, entry('overview.card').view)
+  assert.equal(entry('statusbar.item').view, 'home')
+  const menu = slots.filter((s) => s.slot === 'menu.item' && s.when.in.includes('composer'))
+  assert.deepEqual(menu.map((s) => s.id), ['find-memory-menu', 'save-memory-draft'])
+  for (const item of menu) {
+    assert.deepEqual(item.when.in, ['composer'])
+    assert.equal(item.of, undefined)
+  }
+  assert.deepEqual(slots.filter((s) => s.slot === 'composer.action').map((s) => [s.id, s.of]),
+    [['find-memory', menu[0].id]])
+})
+
+test('composer lookup isolates project, global and sidebar filters and prepares scoped drafts', async (t) => {
+  const srv = await startTestServer()
+  t.after(srv.close)
+  const project = { projectKey: 'p1', projectName: 'First' }
+  const scope = { layer: 'project', ...project }
+  for (const [target, id, title, body] of [
+    [scope, 'rule', '部署规范', '仅在周五发布。'],
+    [scope, 'owner', '联系人', '小明\n小林'],
+    [{ layer: 'project', projectKey: 'p2' }, 'rule', '另一个项目', '不可混入'],
+    [{ layer: 'global' }, 'rule', '全局约定', '全局正文'],
+    [{ layer: 'bot', botId: 'ops' }, 'rule', '机器人', '机器人正文'],
+  ]) {
+    assert.ok((await srv.service.create({ scope: target, id, draft: { title, body } })).ok)
+  }
+  const drafts = []
+  const plugin = loadKettuPluginSandbox({
+    serverUrl: srv.baseUrl, apiToken: srv.token, compose: (o) => drafts.push(o),
+  })
+  const sidebar = { scope: 'project:p2', query: '另一个' }
+  plugin.storage.set('home_filter', sidebar)
+  const find = (extra) => plugin.emit('slot.run', {
+    slot: 'menu.item', in: 'composer', id: 'find-memory-menu', locale: 'zh-CN', text: 'do not upload', ...extra,
+  })
+  const quick = (await find({ project })).open
+  assert.equal(quick.view, 'quick-memory')
+  assert.deepEqual(quick.params, { layer: 'project', key: 'p1', name: 'First' })
+  assert.deepEqual((await find({ session: project })).open, quick)
+  assert.deepEqual((await find({})).open.params, { layer: 'global' })
+  assert.equal(await find({ in: 'message', project }), undefined)
+  for (const source of [{ project }, { session: project }, {}]) {
+    const button = await plugin.emit('slot.run', { slot: 'composer.action', id: 'find-memory', ...source })
+    assert.deepEqual(button, await find(source))
+  }
+  const recent = await plugin.emit('view.data', { ...quick, locale: 'zh-CN' })
+  const list = recent.blocks.find((b) => b.type === 'list')
+  assert.deepEqual(list.rows.map((r) => r.title).sort(), ['联系人', '部署规范'].sort())
+  assert.match(list.title, /最近更新/)
+  const search = await plugin.emit('view.action', { ...quick, action: 'search', values: { q: ' 部署 ' } })
+  const result = await plugin.emit('view.data', search.open)
+  assert.equal(result.blocks[1].rows.length, 1)
+  const detail = result.blocks[1].rows[0].actions[0].open
+  assert.deepEqual(detail.params, { id: 'rule', layer: 'project', key: 'p1' })
+  const global = (await plugin.emit('view.action', {
+    ...quick, action: 'search', values: { layer: 'global', q: '全局' },
+  })).open
+  const globals = await plugin.emit('view.data', global)
+  assert.deepEqual(globals.blocks[1].rows.map((r) => r.title), ['全局约定'])
+  assert.deepEqual(plugin.storage.get('home_filter'), sidebar)
+  assert.doesNotMatch(JSON.stringify([...plugin.storage]), /do not upload/)
+  const detailView = await plugin.emit('view.data', detail)
+  assert.ok(detailView.blocks.some((b) => b.actions?.find((a) => a.id === 'compose-memory')))
+  assert.equal(detailView.blocks.find((b) => b.id === 'plain-text').blocks[0].code, '仅在周五发布。')
+  assert.equal(drafts.length, 0)
+  await plugin.emit('view.action', { ...detail, action: 'compose-memory' })
+  assert.equal(drafts[0].project, 'p1')
+  assert.match(drafts[0].text, /> 部署规范\n> 仅在周五发布。/)
+  const select = recent.blocks.find((b) => b.type === 'disclosure').blocks[0]
+  const batch = { ...quick, action: select.submit.id, block: select.id, values: { ids: ['owner', 'rule'] } }
+  await plugin.emit('view.action', batch)
+  assert.equal(drafts[1].project, 'p1')
+  assert.match(drafts[1].text, /> 小明\n> 小林[\s\S]*周五/)
+  assert.doesNotMatch(drafts[1].text, /不可混入|全局正文|机器人正文/)
+  await plugin.emit('view.action', { ...globals.blocks[1].rows[0].actions[0].open, action: 'compose-memory' })
+  assert.equal(Object.hasOwn(drafts[2], 'project'), false)
+  assert.match(drafts[2].text, /全局正文/)
+  await plugin.emit('view.action', {
+    view: 'memory-detail', action: 'compose-memory', params: { layer: 'bot', key: 'ops', id: 'rule' },
+  })
+  assert.equal(drafts[3].project, null)
+  assert.match(drafts[3].text, /机器人正文/)
+  assert.ok((await plugin.emit('view.action', { ...batch, params: global.params })).error)
+  for (const ids of [[], ['rule', 'rule'], ['a', 'b', 'c', 'd', 'e', 'f']]) {
+    assert.ok((await plugin.emit('view.action', { ...batch, values: { ids } })).error)
+  }
+  srv.service.delete({ scope, id: 'owner' })
+  assert.ok((await plugin.emit('view.action', batch)).error)
+  assert.equal(drafts.length, 4)
+  const older = loadKettuPluginSandbox({ serverUrl: srv.baseUrl, apiToken: srv.token })
+  const failed = await older.emit('view.action', { ...detail, action: 'compose-memory', locale: 'zh-CN' })
+  assert.match(failed.error, /0\.1\.111.*手动复制/)
+})
+
+test('composer ignores unsent content during lookup and saves a draft only after confirmation', async (t) => {
+  const srv = await startTestServer()
+  t.after(srv.close)
+  const calls = []
+  const plugin = loadKettuPluginSandbox({
+    serverUrl: srv.baseUrl, apiToken: srv.token,
+    mockFetch: async (url, init) => {
+      calls.push([url, init.body])
+      const res = await fetch(url, init)
+      return { status: res.status, body: await res.text() }
+    },
+  })
+  const text = '尚未发送\n' + '长'.repeat(2100)
+  const project = { projectKey: 'new', projectName: '新项目' }
+  const menu = { slot: 'menu.item', id: 'save-memory-draft', in: 'composer', text, project, locale: 'zh-CN' }
+  const lookup = await plugin.emit('slot.run', { ...menu, id: 'find-memory-menu' })
+  await plugin.emit('view.data', lookup.open)
+  assert.equal(JSON.parse(calls[0][1]).query, '')
+  for (const bad of [{ text: '  ' }, { cut: true }, { text: 'a'.repeat(8001) }]) {
+    assert.ok((await plugin.emit('slot.run', { ...menu, ...bad })).error)
+  }
+  const save = (await plugin.emit('slot.run', menu)).open
+  const form = await plugin.emit('view.data', save)
+  const values = Object.fromEntries(form.fields.map((f) => [f.key, f.value]))
+  assert.equal(values.scope, 'project:new')
+  assert.equal(values.keepFull, true)
+  assert.equal(values.body.length, 2000)
+  assert.doesNotMatch(JSON.stringify([calls, save, [...plugin.storage]]), /尚未发送/)
+  const action = { ...save, action: 'save', values }
+  assert.ok((await plugin.emit('view.action', { ...action, values: { ...values, scope: '' } })).error)
+  const created = await plugin.emit('view.action', action)
+  const id = created.open.params.id
+  assert.equal(srv.service.get({ scope: { layer: 'project', ...project }, id }).body, text)
+  assert.ok((await plugin.emit('view.action', action)).error)
+  assert.equal(calls.filter(([url]) => url.endsWith('/create')).length, 1)
+  const pending = (await plugin.emit('slot.run', menu)).open
+  await plugin.emit('settings.changed', {})
+  const stale = await plugin.emit('view.action', { ...action, params: pending.params })
+  assert.match(stale.error, /expired/)
+  assert.equal(calls.filter(([url]) => url.endsWith('/create')).length, 1)
+})
+
+test('usage card and on-demand review use real HTTP stats and isolated memory pairs', async (t) => {
+  const srv = await startTestServer()
+  t.after(srv.close)
+  const scope = { layer: 'project', projectKey: 'docs', projectName: 'Docs' }
+  for (const id of ['one', 'two']) {
+    await srv.service.create({ scope, id, draft: { title: '发版', body: '周五' } })
+  }
+  const plugin = loadKettuPluginSandbox({ serverUrl: srv.baseUrl, apiToken: srv.token })
+  const card = await plugin.emit('view.data', {
+    view: 'overview-card', subject: { slot: 'usage.card', id: 'memory-usage' }, locale: 'zh-CN',
+  })
+  const calls = card.blocks[0].items.find((item) => item.label.includes('云端调用'))
+  assert.equal(calls.value, 0)
+  const review = card.blocks[1].actions.find((a) => a.id === 'review-pairs').open
+  assert.equal((await plugin.emit('view.data', review)).blocks[1].rows.length, 0)
+  const selected = await plugin.emit('view.action', {
+    ...review, action: 'review', values: { scope: 'project:docs' },
+  })
+  const page = await plugin.emit('view.data', { ...selected.open, locale: 'zh-CN' })
+  const pairs = page.blocks[1].rows
+  assert.equal(pairs.length, 1)
+  assert.equal(pairs[0].badges[0].text, '完全重复')
+  assert.deepEqual(pairs[0].actions.map((a) => a.open.params.id).sort(), ['one', 'two'])
+  assert.ok(pairs[0].actions.every((a) => a.open.params.key === 'docs'))
+})
+
+test('status bar coalesces requests and isolates optional usage errors and private data', async () => {
+  let statusCalls = 0
+  let status = 200
+  let usage = [{ calls: 3, failed: 1, input: 50, output: 10 }, { calls: 2, failed: 0, input: 12, output: 3 }]
+  const plugin = loadKettuPluginSandbox({
+    serverUrl: 'https://test.invalid', apiToken: 'private-token',
+    mockFetch: async (url) => {
+      if (url.endsWith('/v1/ai/status')) {
+        return usage ? { status: 200, body: JSON.stringify({ usage }) } : { status: 404, body: 'private' }
+      }
+      assert.ok(url.endsWith('/v1/memory/status'))
+      statusCalls++
+      return { status, body: JSON.stringify({
+        healthy: true, version: '0.2.5', apiVersion: 1, summary: 'private body',
+        counts: { global: 2, project: 1, bot: 0 },
+        embeddingEnabled: true, embeddingState: 'timeout', embeddingMode: 'remote',
+        localSemantic: { state: 'ready', indexed: 2, total: 3, failed: 0, pending: 1 },
+      }) }
+    },
+  })
+  const bar = { slot: 'statusbar.item', id: 'memory-status', locale: 'zh-CN' }
+  const [zh, en] = await Promise.all([plugin.emit('slot.item', bar), plugin.emit('slot.item', { ...bar, locale: 'en' })])
+  assert.equal(statusCalls, 1)
+  assert.match(zh.text, /云端超时.*本地语义/)
+  assert.match(en.text, /Cloud timeout/)
+  assert.equal(zh.refreshSeconds, 60)
+  const args = { view: 'overview-card', subject: { slot: 'usage.card' }, locale: 'zh-CN' }
+  const card = await plugin.emit('view.data', args)
+  assert.equal(card.blocks[0].items.at(-2).value, '2 / 3')
+  assert.equal(card.blocks[0].items.at(-1).value, 5)
+  assert.match(card.blocks[0].items.at(-1).note, /失败 1.*75 tokens/)
+  usage = null
+  const older = await plugin.emit('view.data', args)
+  assert.equal(older.blocks[0].items[0].value, 3)
+  assert.equal(older.blocks[0].items.at(-1).value, '—')
+  status = 401
+  await plugin.emit('settings.changed', {})
+  const error = await plugin.emit('slot.item', bar)
+  assert.equal(error.tone, 'danger')
+  assert.match(error.detail, /核对 API 令牌/)
+  assert.doesNotMatch(JSON.stringify([zh, en, error, older]), /private/)
 })

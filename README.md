@@ -1,12 +1,14 @@
-# Kettu Hybrid Memory 0.2.5
+# Kettu Hybrid Memory 0.2.6
 
-把 Kettu 的全局、项目和机器人记忆保存在自己的服务器上。默认使用基础模式，无需模型密钥，即可用中文搜索、内置语义搜索、侧边栏工作台、全局搜索、划词存记忆、核对重复与冲突、查看修订历史和找回误删的记忆。需要单独安装「混合记忆」插件，要求 Kettu ≥ 0.1.98。
+把 Kettu 的全局、项目和机器人记忆保存在自己的服务器上。基础模式内置中英文语义搜索，无需模型密钥。在 Kettu 侧边栏可以跨范围查找、编辑记忆、查看修订历史、恢复误删内容。使用前请部署服务端并安装「混合记忆」插件（Kettu 0.1.98+）。
 
-**0.2.5 更新**　适配 Kettu 0.1.98 插件槽位与页面视图，新增侧边栏记忆工作台、总览健康度卡片、全局搜索接入与消息/划词一键存记忆；服务端新增跨范围检索接口 `POST /v1/memory/search-all`、作用域详情，并将云端查询向量超时放宽至 1,200 ms。查看[更新日志](CHANGELOG.md)和[内置语义搜索](docs/local-semantic.md)。
+**0.2.6 新增**　在输入框点「+」→「查找记忆」，搜索当前项目或全局，选 1 至 5 条同一范围的记忆预填新会话。也可以在「+」菜单确认保存草稿。独立查找按钮默认隐藏。输入框下方显示检索状态，「用量」页可查看索引进度与云端调用次数。
 
-Self-hosted Kettu memory backend with CJK-aware FTS5, built-in on-server semantic search, cross-scope search, native Kettu sidebar/overview/search/capture integration, revision history, importance ranking, conflict review, reversible merging and retention rules. Requires a separate Tier 2 plugin (Kettu ≥ 0.1.98). [Plugin guide / 插件指南](plugin/README.md) · [Operations / 迁移与恢复](OPERATIONS.md) · [Roadmap / 规划](ROADMAP.md)
+**从 0.2.5 升级**　只需更新插件，无新增权限，无需迁移数据库。新会话识别所选项目需要 Kettu 0.1.109+，预填草稿需要 0.1.111+。详见[插件指南](plugin/README.md)和[更新日志](CHANGELOG.md)。
 
-[下载 0.2.5 服务端、插件和校验文件](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.5) · [升级与备份](OPERATIONS.md) · [可选的云端智能](docs/ai-setup.md)
+Self-hosted Kettu memory with on-server semantic search, cross-scope lookup, revision history and recovery. Search from the composer and prefill a new session with selected memories on Kettu 0.1.111+. The 0.2.6 plugin works with 0.2.5 servers. [Plugin guide](plugin/README.md) · [Operations](OPERATIONS.md) · [Roadmap](ROADMAP.md)
+
+[下载 0.2.6 服务端、插件和校验文件](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.6) · [升级与备份](OPERATIONS.md) · [可选的云端智能](docs/ai-setup.md)
 
 ## 让 Agent 帮你部署 / Deploy with an agent
 
@@ -29,7 +31,7 @@ https://raw.githubusercontent.com/Rladmsrl/kettu-hybrid-memory/main/README.md
 
 1. **检查目标主机。** 如果已部署，报告版本和运行状态，未经确认不[升级](OPERATIONS.md)。首次安装请新建一个长期保留的目录。优先选用端口 `18787`，如已占用则换用空闲端口，保留原有服务。
 2. **根据已有环境选择一种方式。**
-   - **Node.js**　macOS 或 Linux 已有 Node.js 24+ 和 npm 时，从[发布页](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.5)下载 `kettu-hybrid-memory-0.2.5.tar.gz` 和同名 `.sha256` 文件。校验通过后解压，按下方「本机安装」启动。保持前台进程运行，验证时另开终端。
+   - **Node.js**　macOS 或 Linux 已有 Node.js 24+ 和 npm 时，从[发布页](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/tag/v0.2.6)下载 `kettu-hybrid-memory-0.2.6.tar.gz` 和同名 `.sha256` 文件。校验通过后解压，按下方「本机安装」启动。保持前台进程运行，验证时另开终端。
    - **Docker**　确认 Docker 引擎运行在目标主机上，按下方「直接使用 Docker 镜像」启动。使用独立的容器名和数据卷，检查宿主机端口映射。
 3. **限制访问。** 只在宿主机的 `127.0.0.1` 上提供服务。远程访问使用指定域名的 HTTPS 反向代理，保留 `Authorization` 请求头。令牌保存在目标主机权限为 `0600` 的 `.env` 中，不写入聊天、日志或命令行参数。
 4. **验证连接。** 确认 `GET /healthz` 返回 `200`，不带令牌访问 `GET /v1/status` 返回 `401`。在目标主机用脚本从本次部署的 `.env` 读取 `API_TOKEN`，在内存中构造 Bearer 请求头，重新请求状态接口。确认返回 `200`、`healthy: true` 和预期版本。远程部署还要通过 HTTPS 域名复测。
@@ -44,17 +46,17 @@ https://raw.githubusercontent.com/Rladmsrl/kettu-hybrid-memory/main/README.md
 Verify the matching checksum in a clean directory before extraction. Use Node 24+ on macOS or Linux. Choose a free port. The example uses 18787 to avoid an existing server on the default 8787.
 
 ```sh
-shasum -a 256 -c kettu-hybrid-memory-0.2.5.tar.gz.sha256
-mkdir khm-025
-tar -xzf kettu-hybrid-memory-0.2.5.tar.gz -C khm-025
-cd khm-025
+shasum -a 256 -c kettu-hybrid-memory-0.2.6.tar.gz.sha256
+mkdir khm-026
+tar -xzf kettu-hybrid-memory-0.2.6.tar.gz -C khm-026
+cd khm-026
 npm run deploy -- --port 18787
 ```
 
 1. 首次启动生成 32 字节随机令牌，写入私有 `.env`。用本地可信编辑器取出 API_TOKEN 的值。不要贴进聊天、URL、日志或 shell 历史。重复启动沿用原值。只初始化可用 `npm run setup -- --port 18787`。
 2. 在同机访问 [管理页](http://127.0.0.1:18787/) 并验证登录。[/healthz](http://127.0.0.1:18787/healthz) 仅检查进程。管理页支持持久化 HttpOnly 登录会话，登录后可选 global、project 或 bot，新建、编辑、搜索、核对相似项、展开历史、移入回收站、确认恢复或二次确认永久清除。公用设备离开时请点击「退出登录」。
 3. 若使用配套插件 ZIP，先校验其 .sha256，解压到独立目录，确认根目录有 plugin.json，按宿主本地插件安装流程加载。在插件设置填写服务根地址和令牌。先核对认证状态、版本与数量，再决定是否在设置的记忆页选择目标层。旧配置和数据不会自动迁移。停止前台 Node 可用 Ctrl+C。
-4. 首次接入前阅读[备份与迁移](OPERATIONS.md)。升级请用新目录和快照。0.2.1–0.2.4 插件可继续访问 0.2.5 服务器；0.2.5 插件连接 0.2.4 服务器时也会自动回退逐范围查询。全站云端智能与网页会话需要 0.2.3+，内置语义搜索需要 0.2.4+，跨范围混合搜索接口需要 0.2.5 服务端，建议先升级服务端。
+4. 首次接入前阅读[备份与迁移](OPERATIONS.md)。已有 0.2.5 服务端可只更新插件，无需迁移数据库。升级服务端时请用新目录和快照。0.2.1–0.2.5 插件可继续访问 0.2.6 服务器。全站云端智能与网页会话需 0.2.3+，内置语义搜索需 0.2.4+，跨范围混合搜索接口需 0.2.5+。连接 0.2.4 时插件自动回退逐范围查询。
 
 Copy only the generated API_TOKEN value from the private .env file into the management page and Kettu settings. Open the base URL on the same device. Check status, counts and version before routing any layer in Settings › Memory. Keep the original server and plugin available through cutover. Stop foreground Node with Ctrl+C. Use a new deployment and the snapshot procedure for upgrades.
 
@@ -103,9 +105,9 @@ Open the server URL, select a scope and inspect a record to correct its score or
   test "${#secret}" -eq 64
   printf 'API_TOKEN=%s\n' "$secret" > .env
   unset secret
-  docker run -d --name khm-025 --restart unless-stopped \
-    --env-file .env -p 127.0.0.1:18787:8787 -v khm-025-data:/data \
-    ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.5
+  docker run -d --name khm-026 --restart unless-stopped \
+    --env-file .env -p 127.0.0.1:18787:8787 -v khm-026-data:/data \
+    ghcr.io/rladmsrl/kettu-hybrid-memory:0.2.6
 )
 ```
 

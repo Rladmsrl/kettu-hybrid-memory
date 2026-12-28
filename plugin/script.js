@@ -1,7 +1,4 @@
-// Kettu Tier 2 QuickJS Memory Backend Plugin for kettu-hybrid-memory (0.2.5 / Kettu >=0.1.98).
-// Implements all 7 `memory.*` hooks, Kettu 0.1.98 UI slots (sidebar.page, overview.card,
-// search.source, message.action), declarative views (home, overview-card, memory-detail,
-// save-memory, edit-memory, trash) and graceful fallback for 0.2.4 servers.
+// Hybrid Memory 0.2.6 · Kettu >=0.1.98. ui.compose is optional (0.1.111+).
 
 const SESSION_CONTEXT_TIMEOUT_MS = 1200
 const STATUS_TIMEOUT_MS = 4000
@@ -13,10 +10,17 @@ const FORM_BODY_MAX = 2000
 const SERVER_BODY_MAX = 8000
 const HOME_PAGE_SIZE = 20
 const MAX_FORM_CHOICES = 50
+const QUICK_LIMIT = 10
+const COMPOSE_LIMIT = 5
+const DRAFT_LIMIT = 5
+
+// An unsent composer draft must never enter persistent plugin storage.
+const composerDrafts = new Map()
 
 let lastStatusSyncAt = 0
 let statusSeq = 0
 let inflightViewSync = null
+let statusItemRequest = null
 
 // In-memory fallback store for test sandboxes that do not implement kettu storage.*.
 const memoryStore = new Map()
@@ -63,6 +67,7 @@ async function randomHex(bytes = 8) {
 }
 
 async function refreshViews(viewNames) {
+  statusItemRequest = null
   const list = Array.isArray(viewNames) ? viewNames : ['home', 'overview-card']
   for (const view of list) {
     try {
@@ -487,7 +492,7 @@ async function diagnose(payload) {
     return { healthy: false, summary }
   }
   const data = res.data || {}
-  if (data.apiVersion !== 1 || !/^0\.2\.\d+$/.test(data.version)) {
+  if (!isCompatibleStatus(data)) {
     const summary = isZh
       ? '请使用 0.2.x 服务端（自动整理需 0.2.2）'
       : 'Use server 0.2.x (0.2.2+ for cloud automation)'
@@ -760,7 +765,7 @@ function buildDraftFromText(rawText, session, isZh) {
   const description = clipChars(oneLine(secondLine), 200)
   const body = clipChars(cleaned, SERVER_BODY_MAX)
   const projectKey = session && typeof session.projectKey === 'string' && session.projectKey.trim()
-    ? session.projectKey.trim()
+    ? session.projectKey
     : null
   const projectName = projectKey
     ? oneLine(session.projectName || projectKey)
@@ -774,7 +779,7 @@ function buildDraftFromText(rawText, session, isZh) {
     projectKey,
     projectName,
     source: {
-      agentId: session && typeof session.agentId === 'string' ? session.agentId : null,
+      agentId: (session && (session.agentId || session.agent)) || null,
       sessionId: session && typeof session.id === 'string' ? session.id : null,
     },
     createdAt: Date.now(),
@@ -870,6 +875,8 @@ kettu.on('memory.delete', async (payload) => {
 })
 
 kettu.on('settings.changed', async (payload) => {
+  composerDrafts.clear()
+  statusItemRequest = null
   await diagnose(payload)
   await refreshViews(['home', 'overview-card'])
 })
@@ -879,8 +886,41 @@ kettu.on('app.locale', async (payload) => {
 })
 
 // ---------------------------------------------------------------------------
-// Kettu 0.1.98 Slots: search.source & message.action
+// Search, message and composer slots
 // ---------------------------------------------------------------------------
+
+function isCompatibleStatus(data) {
+  return data.apiVersion === 1 && /^0\.2\.\d+$/.test(data.version)
+}
+
+// Kettu polls only while visible. Share one request across simultaneous session bars.
+kettu.on('slot.item', async (req) => {
+  if (!req || req.slot !== 'statusbar.item' || req.id !== 'memory-status') return
+  const isZh = isZhLocale(req.locale)
+  const now = Date.now()
+  if (!statusItemRequest || now - statusItemRequest.at >= STATUS_SYNC_COOLDOWN_MS) {
+    statusItemRequest = { at: now, result: apiRequest('POST', '/v1/memory/status', {}, 2000) }
+  }
+  const res = await statusItemRequest.result
+  const prefix = isZh ? '记忆 · ' : 'Memory · '
+  if (!res.ok || !isCompatibleStatus(res.data) || !res.data.healthy) {
+    const setup = res.code === 'needs_setup'
+    const text = setup ? (isZh ? '待配置' : 'Setup needed') : (isZh ? '服务异常' : 'Unavailable')
+    const detail = !res.ok ? formatErrorMessage(res.code, isZh)
+      : !isCompatibleStatus(res.data) ? (isZh ? '请使用 0.2.x 服务端' : 'Use server 0.2.x')
+      : (isZh ? '请检查记忆服务状态' : 'Check the memory service')
+    return { text: prefix + text, detail, tone: setup ? 'warning' : 'danger', refreshSeconds: 30 }
+  }
+  const mode = describeStatusMode(res.data, isZh)
+  const { global, project, bot } = res.data.counts
+  const total = global + project + bot
+  const count = isZh ? total + ' 条记忆' : total + (total === 1 ? ' memory' : ' memories')
+  return {
+    text: prefix + mode.badge, detail: count + ' · ' + mode.note,
+    tone: mode.tone === 'success' ? 'neutral' : mode.tone,
+    refreshSeconds: 60,
+  }
+})
 
 kettu.on('slot.search', async (req) => {
   if (!req || req.id !== 'memory-search') return undefined
@@ -924,6 +964,34 @@ kettu.on('slot.run', async (req) => {
   if (!req) return undefined
   const isZh = isZhLocale(req.locale)
 
+  const composerMenu = req.slot === 'menu.item' && req.in === 'composer'
+  if ((composerMenu && req.id === 'find-memory-menu') ||
+      (req.slot === 'composer.action' && req.id === 'find-memory')) {
+    // Deliberately ignore req.text. A new session has project, an existing one has session.
+    const project = req.session || req.project
+    const key = project && project.projectKey
+    const params = { layer: 'global' }
+    if (typeof key === 'string' && key.trim()) {
+      if (key.length > 200) return { error: isZh ? '项目标识过长，请从侧边栏查找' : 'Project key too long. Use the sidebar.' }
+      params.key = key
+      params.name = clipChars(oneLine(project.projectName || key), 60)
+      params.layer = 'project'
+    }
+    return { open: { view: 'quick-memory', params } }
+  }
+
+  if (composerMenu && req.id === 'save-memory-draft') {
+    const text = typeof req.text === 'string' ? req.text.trim() : ''
+    if (!text) return { error: isZh ? '请先输入草稿' : 'Write a draft first' }
+    if (req.cut || Array.from(text).length > SERVER_BODY_MAX) {
+      return { error: isZh ? '草稿超过 8,000 字，请精简后再保存' : 'Shorten the draft to 8,000 characters before saving.' }
+    }
+    const id = await randomHex()
+    if (composerDrafts.size >= DRAFT_LIMIT) composerDrafts.delete(composerDrafts.keys().next().value)
+    composerDrafts.set(id, buildDraftFromText(text, req.session || req.project, isZh))
+    return { open: { view: 'save-memory', params: { composer: id } } }
+  }
+
   if (req.id === 'save-to-memory') {
     const text = typeof req.text === 'string' ? req.text.trim() : ''
     if (!text) {
@@ -945,7 +1013,155 @@ kettu.on('slot.run', async (req) => {
 })
 
 // ---------------------------------------------------------------------------
-// Views: overview-card, home, memory-detail, save-memory, edit-memory, trash
+// Quick lookup is scoped to this view. It never reads or changes the sidebar filter.
+// ---------------------------------------------------------------------------
+
+function quickScope(params) {
+  if (params.layer === 'global') return { layer: 'global' }
+  if (params.layer === 'project' && params.key) {
+    return { layer: 'project', projectKey: params.key, projectName: params.name || params.key }
+  }
+  return null
+}
+
+function selectionBlockId(scope, query) {
+  return 'select-' + hashRef(scopeKeyFromScope(scope) + '\0' + query)
+}
+
+async function renderQuickMemory(req) {
+  const isZh = isZhLocale(req.locale)
+  const params = req.params || {}
+  const scope = quickScope(params)
+  if (!scope) {
+    return { blocks: [{ type: 'empty', title: isZh ? '请从输入框重新打开查找' : 'Reopen Find memories from the composer' }] }
+  }
+  const query = params.q || ''
+  const res = await apiRequest('POST', '/v1/memory/list', { scope, query, limit: QUICK_LIMIT }, SEARCH_TIMEOUT_MS)
+  if (!res.ok) return buildDisconnectedBlocks(res, isZh)
+  if (!Array.isArray(res.data.items)) return buildDisconnectedBlocks({ code: 'invalid_response' }, isZh)
+  const items = res.data.items.slice(0, QUICK_LIMIT)
+  const fields = []
+  if (params.key) {
+    fields.push({
+      type: 'choice', key: 'layer', label: isZh ? '查找范围' : 'Scope', value: scope.layer,
+      options: [
+        { value: 'project', label: scopeDisplayLabel(quickScope({ ...params, layer: 'project' }), isZh) },
+        { value: 'global', label: isZh ? '全局' : 'Global' },
+      ],
+    })
+  }
+  fields.push({
+    type: 'text', key: 'q', label: isZh ? '搜索记忆' : 'Search memories', value: query, maxLength: 200,
+    placeholder: isZh ? '输入关键词，留空查看最近更新' : 'Search or leave blank for recent updates',
+  })
+  const blocks = [
+    {
+      type: 'form', id: 'quick-search', fields,
+      submit: { id: 'search', label: isZh ? '查找' : 'Search', icon: 'search', primary: true },
+      ...(query ? { actions: [{ id: 'recent', label: isZh ? '最近更新' : 'Recent', icon: 'clock' }] } : {}),
+    },
+    {
+      type: 'list', id: 'quick-results',
+      title: scopeDisplayLabel(scope, isZh) + ' · ' +
+        (query ? (isZh ? '搜索结果' : 'Results') : (isZh ? '最近更新' : 'Recent updates')),
+      rows: items.map((entry) => ({
+        id: entry.id,
+        title: clipChars(entry.title || entry.id, 160),
+        subtitle: clipChars(oneLine(entry.description || entry.body), 160),
+        end: formatShortDate(entry.updatedAt),
+        actions: [{
+          id: 'read', label: isZh ? '查看详情' : 'Details',
+          open: { view: 'memory-detail', params: paramsForEntry(scope, entry.id) },
+        }],
+      })),
+      empty: {
+        title: isZh ? '本范围没有匹配的记忆' : 'No matches in this scope',
+        description: isZh ? '试试其他关键词，或到侧边栏查找其他范围。' : 'Try another query or browse other scopes in the sidebar.',
+      },
+    },
+  ]
+  if (items.length > 1) {
+    blocks.push({
+      type: 'disclosure', id: 'select-memories', title: isZh ? '选多条记忆开始新会话' : 'Start with multiple memories',
+      blocks: [{
+        type: 'form', id: selectionBlockId(scope, query),
+        fields: [{
+          type: 'choices', key: 'ids', label: isZh ? '最多选 5 条，只填草稿' : 'Select up to 5 · draft only',
+          options: items.map((item) => ({
+            value: item.id, label: clipChars(item.title || item.id, 80),
+          })),
+        }],
+        submit: { id: 'compose-selected', label: isZh ? '预填新会话' : 'Prepare new session', icon: 'comment' },
+      }],
+    })
+  }
+  blocks.push({
+    type: 'buttons',
+    actions: [{ id: 'library', label: isZh ? '打开全部记忆' : 'All memories', icon: 'database', open: { view: 'home' } }],
+  })
+  return { blocks }
+}
+
+function handleQuickAction(req) {
+  const isZh = isZhLocale(req.locale)
+  const params = req.params || {}
+  const values = req.values || {}
+  if (req.action === 'refresh') return
+  if (req.action === 'search' || req.action === 'recent') {
+    const layer = params.key && (values.layer || params.layer) === 'project' ? 'project' : 'global'
+    const next = { ...params, layer }
+    const query = req.action === 'search' && typeof values.q === 'string' ? values.q.trim() : ''
+    if (query) next.q = clipChars(query, 200)
+    else delete next.q
+    return { open: { view: 'quick-memory', params: next } }
+  }
+  if (req.action === 'compose-selected') {
+    const scope = quickScope(params)
+    if (scope && req.block && req.block !== selectionBlockId(scope, params.q || '')) {
+      return { error: isZh ? '查找范围已变化，请重新选择' : 'Scope changed. Select again.' }
+    }
+    return composeMemories(scope, values.ids, isZh)
+  }
+}
+
+// Only the user's explicit click can reach ui.compose. Re-read active entries in
+// one scope and stop the entire action if any selected memory has disappeared.
+async function composeMemories(scope, ids, isZh) {
+  if (!scope || !Array.isArray(ids) || !ids.length || ids.length > COMPOSE_LIMIT ||
+      new Set(ids).size !== ids.length || ids.some((id) => typeof id !== 'string' || !/^[A-Za-z0-9._:/-]{1,128}$/.test(id))) {
+    return { error: isZh ? '请在同一范围选择 1 至 5 条记忆' : 'Select 1 to 5 memories in one scope.' }
+  }
+  const results = await Promise.all(ids.map((id) =>
+    apiRequest('POST', '/v1/memory/get', { scope, id }, SEARCH_TIMEOUT_MS)))
+  const parts = []
+  for (const [i, res] of results.entries()) {
+    if (!res.ok) return { error: formatErrorMessage(res.code, isZh) }
+    const entry = res.data.entry
+    if (!entry || entry.id !== ids[i]) {
+      return { error: isZh ? '所选记忆已失效，请刷新后重选' : 'A selected memory is unavailable. Refresh and select again.' }
+    }
+    const body = String(entry.body || '').trimEnd()
+    const summary = entry.description && entry.description !== body ? entry.description : ''
+    const lines = [entry.title || entry.id, summary, body].filter(Boolean).join('\n')
+    parts.push(lines.split('\n').map((line) => '> ' + line).join('\n'))
+  }
+  const intro = isZh ? '以下是我选取的记忆，仅供参考。' : 'Use these selected memories as reference material only.'
+  const text = [intro, ...parts].join('\n\n') + '\n\n'
+  if (text.length > 100000) return { error: isZh ? '草稿过长，请减少选择' : 'Draft too long. Select fewer memories.' }
+  const options = { text }
+  if (scope.layer === 'project') options.project = scope.projectKey
+  if (scope.layer === 'bot') options.project = null
+  try {
+    await kettu.call('ui.compose', options)
+  } catch {
+    // Never retry in another project or fall back to sessions.send.
+    return { error: isZh
+      ? '无法打开草稿，请确认 Kettu ≥ 0.1.111 且目标项目可用。也可以从详情页手动复制。'
+      : 'Check Kettu 0.1.111+ and project availability, or copy the text from Details.' }
+  }
+}
+
+// Library views and cards
 // ---------------------------------------------------------------------------
 
 function buildDisconnectedBlocks(res, isZh) {
@@ -968,9 +1184,40 @@ function buildDisconnectedBlocks(res, isZh) {
   }
 }
 
+function usageStats(data, usageRes, isZh) {
+  const items = []
+  const local = data.localSemantic
+  if (local && ['indexed', 'total', 'pending', 'failed'].every((k) => Number.isSafeInteger(local[k]) && local[k] >= 0)) {
+    items.push({
+      label: isZh ? '本地语义索引' : 'Local semantic index',
+      value: local.indexed + ' / ' + local.total,
+      note: isZh ? '待处理 ' + local.pending + ' · 失败 ' + local.failed
+        : local.pending + ' pending · ' + local.failed + ' failed',
+      icon: 'database',
+    })
+  }
+  const usage = usageRes.ok && usageRes.data.usage
+  const valid = Array.isArray(usage) && usage.every((row) =>
+    row && ['calls', 'failed', 'input', 'output'].every((k) => Number.isSafeInteger(row[k]) && row[k] >= 0))
+  const sum = (key) => usage.reduce((total, row) => total + row[key], 0)
+  items.push({
+    label: isZh ? '今日云端调用（UTC）' : 'Cloud calls today (UTC)',
+    value: valid ? sum('calls') : '—',
+    note: valid
+      ? (isZh ? '全站 · 失败 ' : 'Site-wide · failed ') + sum('failed') + ' · ' + (sum('input') + sum('output')) + ' tokens'
+      : (isZh ? '用量暂不可用' : 'Usage unavailable'),
+    icon: 'chart',
+  })
+  return items
+}
+
 async function renderOverviewCard(req) {
   const isZh = isZhLocale(req.locale)
-  const statusRes = await apiRequest('POST', '/v1/memory/status', {}, STATUS_TIMEOUT_MS)
+  const usageCard = req.subject && req.subject.slot === 'usage.card'
+  const [statusRes, usageRes] = await Promise.all([
+    apiRequest('POST', '/v1/memory/status', {}, STATUS_TIMEOUT_MS),
+    usageCard ? apiRequest('POST', '/v1/ai/status', { scope: { layer: 'global' }, light: true }, 2500) : null,
+  ])
   if (!statusRes.ok) {
     return {
       refreshSeconds: 60,
@@ -991,7 +1238,17 @@ async function renderOverviewCard(req) {
     }
   }
   const data = statusRes.data
-  const counts = data.counts || { global: 0, project: 0, bot: 0 }
+  if (!isCompatibleStatus(data) || !data.healthy) {
+    return {
+      refreshSeconds: 60,
+      blocks: [{
+        type: 'notice', tone: 'danger',
+        title: isZh ? '记忆服务异常' : 'Memory service unavailable',
+        text: isZh ? '请检查服务状态和 0.2.x 版本兼容性。' : 'Check service health and server 0.2.x compatibility.',
+      }],
+    }
+  }
+  const counts = data.counts
   const total = counts.global + counts.project + counts.bot
   const trashCount = Number.isSafeInteger(data.trashCount) ? data.trashCount : 0
   const embedded = Number.isSafeInteger(data.embeddedCount) ? data.embeddedCount : 0
@@ -1030,6 +1287,7 @@ async function renderOverviewCard(req) {
             value: trashCount,
             icon: 'trash',
           },
+          ...(usageCard ? usageStats(data, usageRes, isZh) : []),
         ],
       },
       {
@@ -1043,6 +1301,12 @@ async function renderOverviewCard(req) {
             primary: true,
           },
           {
+            id: 'review-pairs',
+            label: isZh ? '核对重复与冲突' : 'Review memory pairs',
+            icon: 'list',
+            open: { view: 'memory-review' },
+          },
+          {
             id: 'quick-new',
             label: isZh ? '新建记忆' : 'New Memory',
             icon: 'plus',
@@ -1052,6 +1316,58 @@ async function renderOverviewCard(req) {
       },
     ],
   }
+}
+
+// Pair matching can scan a whole scope. Run only on request, never on a card or status poll.
+async function renderReview(req) {
+  const isZh = isZhLocale(req.locale)
+  const scopesRes = await fetchScopes()
+  if (!scopesRes.ok) return buildDisconnectedBlocks(scopesRes.error, isZh)
+  const contextProject = req.context && req.context.project
+  const { options, seen } = await buildScopeChoiceOptions({ contextProject, scopesRes, isZh })
+  const current = contextProject && contextProject.projectKey ? 'project:' + contextProject.projectKey : 'global'
+  const key = req.params && req.params.layer ? scopeKeyFromScope(scopeFromParams(req.params)) : current
+  const blocks = [{
+    type: 'form', id: 'review-scope',
+    fields: [{
+      key: 'scope', type: 'choice', label: isZh ? '核对范围' : 'Scope',
+      value: seen.has(key) ? key : 'global', options,
+    }],
+    submit: { id: 'review', label: isZh ? '核对此范围' : 'Review this scope', icon: 'list' },
+  }]
+  if (!seen.has(key)) {
+    blocks.push({ type: 'empty', title: isZh ? '范围已变化，请重新选择' : 'Scope unavailable. Select again.' })
+    return { blocks }
+  }
+  const scope = scopeFromScopeKey(key, scopesRes.map)
+  const res = await apiRequest('POST', '/v1/manage/review', { scope, offset: 0, limit: 10 })
+  if (!res.ok) return { blocks: blocks.concat(buildDisconnectedBlocks(res, isZh).blocks) }
+  const labels = isZh
+    ? { exact: '完全重复', similar: '相似', conflict: '可能冲突' }
+    : { exact: 'Duplicate', similar: 'Similar', conflict: 'Possible conflict' }
+  if (!Array.isArray(res.data.items) || !Number.isSafeInteger(res.data.total)) {
+    return buildDisconnectedBlocks({ code: 'invalid_response' }, isZh)
+  }
+  const pairs = res.data.items
+  blocks.push({
+    type: 'list',
+    title: isZh ? '待核对 ' + res.data.total + ' 对' : res.data.total + ' pairs to review',
+    empty: { title: isZh ? '此范围暂无待核对的记忆' : 'No pairs to review in this scope' },
+    rows: pairs.map(({ left, right, kind }, i) => ({
+      id: 'pair-' + i, title: left.title, subtitle: right.title,
+      badges: [{ text: labels[kind], tone: kind === 'conflict' ? 'warning' : 'info' }],
+      actions: [left, right].map((item, j) => ({
+        id: 'read-' + j,
+        label: isZh ? (j ? '查看第二条' : '查看第一条') : (j ? 'View second' : 'View first'),
+        open: { view: 'memory-detail', params: paramsForEntry(scope, item.id) },
+      })),
+    })),
+  })
+  if (pairs.length) blocks.push({
+    type: 'text', muted: true,
+    text: isZh ? '最多预览 10 对。请到服务管理页核对、合并或忽略。' : 'Preview of up to 10 pairs. Review, merge or dismiss on the server dashboard.',
+  })
+  return { blocks }
 }
 
 async function renderHomePage(req) {
@@ -1672,11 +1988,17 @@ async function renderMemoryDetail(req) {
       type: 'buttons',
       actions: [
         {
+          id: 'compose-memory',
+          label: isZh ? '用此记忆新建会话' : 'Start with this memory',
+          description: isZh ? '只预填草稿，由你确认发送' : 'Prepare a draft for you to review and send',
+          icon: 'comment',
+          primary: true,
+        },
+        {
           id: 'open-edit',
           label: isZh ? '编辑' : 'Edit',
           icon: 'file',
           open: { view: 'edit-memory', params: entryParams },
-          primary: true,
         },
         {
           id: 'delete-current',
@@ -1705,6 +2027,14 @@ async function renderMemoryDetail(req) {
           : '_(No body text)_',
     },
   ]
+
+  // A native code block preserves indentation and Markdown without clipboard access.
+  if (entry.body) {
+    blocks.push({
+      type: 'disclosure', id: 'plain-text', title: isZh ? '复制原文' : 'Copy original text',
+      blocks: [{ type: 'code', code: entry.body }],
+    })
+  }
 
   if (similarItems.length > 0) {
     blocks.push({
@@ -1793,6 +2123,11 @@ async function renderMemoryDetail(req) {
 async function handleMemoryDetailAction(req) {
   const isZh = isZhLocale(req.locale)
   if (req.action === 'refresh') return undefined
+  if (req.action === 'compose-memory') {
+    const params = req.params || {}
+    const scope = params.layer === 'bot' && params.key ? scopeFromParams(params) : quickScope(params)
+    return composeMemories(scope, [params.id], isZh)
+  }
   if (req.action === 'delete-current') {
     const params = req.params || {}
     const id = typeof params.id === 'string' ? params.id : ''
@@ -1851,10 +2186,19 @@ async function buildScopeChoiceOptions({ draft, contextProject, scopesRes, isZh 
   return { options, seen, meta }
 }
 
+async function readSaveDraft(params) {
+  if (params && params.composer) return composerDrafts.get(params.composer)
+  return params && params.draft ? storageGet(`draft:${params.draft}`) : null
+}
+
+function expiredDraftMessage(isZh) {
+  return isZh ? '草稿已失效，请从输入框重新打开保存表单' : 'Draft expired. Reopen the save form from the composer.'
+}
+
 async function renderSaveMemoryForm(req) {
   const isZh = isZhLocale(req.locale)
-  const draftId = req.params && typeof req.params.draft === 'string' ? req.params.draft : ''
-  const draft = draftId ? await storageGet(`draft:${draftId}`) : null
+  const draft = await readSaveDraft(req.params)
+  if (req.params && req.params.composer && !draft) throw new Error(expiredDraftMessage(isZh))
   const contextProject = req.context && req.context.project ? req.context.project : null
   const scopesRes = await fetchScopes(CALL_TIMEOUT_MS)
 
@@ -1918,7 +2262,7 @@ async function renderSaveMemoryForm(req) {
         ? `保留超出 2,000 字的原文（共 ${fullBodyChars} 字）`
         : `Keep full clipped text (${fullBodyChars} chars)`,
       description: isZh
-        ? '保持开启且未修改正文时，会完整保存划选/消息全文（上限 8,000 字）。'
+        ? '保持开启且未修改正文时，会完整保存原文（上限 8,000 字）。'
         : 'When on and the body box is unchanged, saves the full clipped text (up to 8,000 chars).',
       value: true,
     })
@@ -1926,7 +2270,7 @@ async function renderSaveMemoryForm(req) {
 
   return {
     ...(draft && draft.projectName
-      ? { scope: [isZh ? `来自会话 · ${draft.projectName}` : `From session · ${draft.projectName}`] }
+      ? { scope: [clipChars((isZh ? '项目 · ' : 'Project · ') + draft.projectName, 80)] }
       : {}),
     fields,
     submit: {
@@ -1948,8 +2292,8 @@ async function handleSaveMemoryAction(req) {
   const description = oneLine(values.description || '')
   let body = typeof values.body === 'string' ? values.body : ''
 
-  const draftId = req.params && typeof req.params.draft === 'string' ? req.params.draft : ''
-  const draft = draftId ? await storageGet(`draft:${draftId}`) : null
+  const draft = await readSaveDraft(req.params)
+  if (req.params && req.params.composer && !draft) return { error: expiredDraftMessage(isZh) }
   if (draft && typeof draft.body === 'string' && values.keepFull === true) {
     const preview = clipChars(draft.body, FORM_BODY_MAX)
     if (body === preview) {
@@ -1957,6 +2301,10 @@ async function handleSaveMemoryAction(req) {
     }
   }
 
+  if (req.params && req.params.composer &&
+      (typeof values.scope !== 'string' || scopeKeyFromScope(scopeFromScopeKey(values.scope)) !== values.scope)) {
+    return { error: isZh ? '请确认草稿保存范围' : 'Confirm the scope for this draft.' }
+  }
   const chosenScopeKey = typeof values.scope === 'string' && values.scope ? values.scope : 'global'
   const scopesRes = await fetchScopes(CALL_TIMEOUT_MS)
   const detailMap = scopesRes.ok ? scopesRes.map : new Map()
@@ -1985,7 +2333,8 @@ async function handleSaveMemoryAction(req) {
 
   const res = await apiRequest('POST', '/v1/memory/create', payload, CALL_TIMEOUT_MS)
   if (!res.ok) return { error: res.message }
-  if (draftId) await storageDelete(`draft:${draftId}`)
+  if (req.params && req.params.composer) composerDrafts.delete(req.params.composer)
+  if (req.params && req.params.draft) await storageDelete(`draft:${req.params.draft}`)
   await refreshViews(['home', 'overview-card'])
   diagnose({ locale: req.locale }).catch(() => null)
 
@@ -2225,7 +2574,9 @@ kettu.on('view.data', async (req) => {
   if (!req || !req.view) return undefined
   if (req.view === 'trash') return renderTrashList(req)
   if (req.view === 'home') return renderHomePage(req)
+  if (req.view === 'quick-memory') return renderQuickMemory(req)
   if (req.view === 'overview-card') return renderOverviewCard(req)
+  if (req.view === 'memory-review') return renderReview(req)
   if (req.view === 'memory-detail') return renderMemoryDetail(req)
   if (req.view === 'save-memory') return renderSaveMemoryForm(req)
   if (req.view === 'edit-memory') return renderEditMemoryForm(req)
@@ -2236,6 +2587,15 @@ kettu.on('view.action', async (req) => {
   if (!req || !req.view || typeof req.action !== 'string') return undefined
   if (req.view === 'trash') return handleTrashAction(req)
   if (req.view === 'home') return handleHomeAction(req)
+  if (req.view === 'quick-memory') return handleQuickAction(req)
+  if (req.view === 'memory-review' && req.action === 'review') {
+    const key = req.values && typeof req.values.scope === 'string' ? req.values.scope : ''
+    const scope = scopeFromScopeKey(key)
+    if (scopeKeyFromScope(scope) !== key) return { error: isZhLocale(req.locale) ? '请选择范围' : 'Select a scope' }
+    const params = paramsForEntry(scope, '')
+    delete params.id
+    return { open: { view: 'memory-review', params } }
+  }
   if (req.view === 'memory-detail') return handleMemoryDetailAction(req)
   if (req.view === 'save-memory') return handleSaveMemoryAction(req)
   if (req.view === 'edit-memory') return handleEditMemoryAction(req)

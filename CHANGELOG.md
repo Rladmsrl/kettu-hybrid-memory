@@ -1,3 +1,31 @@
+# 0.2.6
+
+在 Kettu 输入框点「+」→「查找记忆」，搜“发布规则”，选好要引用的记忆，就能带着项目约定开始新会话。你可以先补充任务，再决定何时发送。
+
+**已有 0.2.5 服务端的用户只需更新插件。** 本版没有新增权限，无需迁移数据库。
+
+## 插件更新
+
+- **在输入框查找记忆**　默认查看当前项目，也可以切到全局。留空可看最近更新，每次最多显示 10 条。独立查找按钮默认隐藏，可在插件页开启。
+- **用记忆新建会话**　在详情页点「用此记忆新建会话」，或从同一范围选 1 至 5 条记忆。插件会重新读取原文并填入草稿。项目记忆会打开所属项目，全局记忆沿用窗口所选项目，机器人记忆打开无项目草稿。
+- **把草稿存为记忆**　在「+」菜单点「将草稿存入记忆」，核对保存范围和正文，确认后才上传到自建服务。最多保存 8,000 字。
+- **查看检索状态和用量**　输入框下方显示检索模式，点击可打开记忆库。「用量」页展示记忆分布、索引进度和全站当日云端调用次数（UTC），还可按范围预览最多 10 对疑似重复、相似或冲突的记忆。
+
+查找时会忽略未发送的草稿。查找表单和 Kettu 全局搜索中的搜索词会发往自建服务。插件沿用 `network.custom` 和 `sessions.summary`，没有启用每轮自动召回。
+
+## 下载与兼容
+
+- [插件 ZIP](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/download/v0.2.6/kettu-hybrid-memory-0.2.6-plugin.zip) · [SHA-256](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/download/v0.2.6/kettu-hybrid-memory-0.2.6-plugin.zip.sha256) · [使用指南](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.6/plugin/README.md)。基础功能支持 Kettu 0.1.98+，新会话识别项目需 0.1.109+，预填草稿需 0.1.111+。旧版可从详情页复制原文。
+- [服务端源码包](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/download/v0.2.6/kettu-hybrid-memory-0.2.6.tar.gz) · [SHA-256](https://github.com/Rladmsrl/kettu-hybrid-memory/releases/download/v0.2.6/kettu-hybrid-memory-0.2.6.tar.gz.sha256) · [部署指南](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.6/README.md) · [升级与备份](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.6/OPERATIONS.md)。本版针对反向代理调整了 HTTP 超时，空闲连接保持 65 秒，请求头超时为 66 秒。接口、检索逻辑和数据库结构不变。
+
+## English
+
+Open **+ → Find memories** in the composer to search the current project or global scope. Select up to five memories from one scope to prefill a new session, then edit and send it yourself. You can also save a draft after confirmation, check search status below the composer and review indexing progress and cloud usage in Usage.
+
+Core features require Kettu 0.1.98+, project detection in new sessions requires 0.1.109+, and draft prefill requires 0.1.111+. No new permissions are required. The plugin works with 0.2.5 servers. The optional server update adjusts HTTP timeouts for reverse proxies without changing the API or database schema.
+
+[完整变更 / Full changelog](https://github.com/Rladmsrl/kettu-hybrid-memory/compare/v0.2.5...v0.2.6)
+
 # 0.2.5
 
 适配 Kettu 0.1.98 插件能力，将混合记忆的日常浏览、跨范围搜索、划词存记忆与状态监控原生接入 Kettu 界面；服务端新增跨作用域检索接口并扩展作用域元数据。

@@ -28,6 +28,8 @@ const LOGIN_WINDOW_MS = 5 * 60 * 1000
 const LOGIN_MAX_FAILURES = 20
 const LOGIN_MAX_INFLIGHT = 5
 const BEARER_MAX_FAILURES = 60
+const KEEP_ALIVE_TIMEOUT_MS = 65_000
+const HEADERS_TIMEOUT_MS = 66_000
 
 function safeTokenEqual(provided, expected) {
   if (typeof provided !== 'string' || typeof expected !== 'string') return false
@@ -241,7 +243,7 @@ export function createMemoryHttpServer({ service, config, log = () => {} }) {
   const bearerFailures = createWindowLimiter(BEARER_MAX_FAILURES)
   const loginInFlight = new Map()
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     const method = (req.method || 'GET').toUpperCase()
     let pathname = req.url || '/'
     try {
@@ -577,4 +579,11 @@ export function createMemoryHttpServer({ service, config, log = () => {} }) {
       })
     }
   })
+
+  // Keep upstream sockets alive longer than typical reverse-proxy idle pools (e.g. Caddy/Nginx)
+  // and keep headersTimeout strictly above keepAliveTimeout per Node.js guidance.
+  server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS
+  server.headersTimeout = HEADERS_TIMEOUT_MS
+
+  return server
 }

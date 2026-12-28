@@ -1,6 +1,6 @@
 # 云端智能接入指南
 
-本页适用于 0.2.4–0.2.5 服务端。使用 0.2.1 的用户请看[对应指南](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/docs/ai-setup.md)。模式与云端智能开关全站统一，作用于全局、所有项目与机器人（不可按单个范围单独设置），并支持一键索引全部旧数据。Kettu 插件始终只需记忆服务的根地址和 `API_TOKEN`。
+本页适用于 0.2.4–0.2.6 服务端。使用 0.2.1 的用户请看[对应指南](https://github.com/Rladmsrl/kettu-hybrid-memory/blob/v0.2.1/docs/ai-setup.md)。模式与云端智能开关全站统一，作用于全局、所有项目与机器人（不可按单个范围单独设置），并支持一键索引全部旧数据。Kettu 插件始终只需记忆服务的根地址和 `API_TOKEN`。
 
 ## 先选模式
 
